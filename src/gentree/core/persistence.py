@@ -18,6 +18,7 @@ thread**; the UI layer is responsible for marshalling them to its own thread.
 from __future__ import annotations
 
 import enum
+import json
 import logging
 import os
 import threading
@@ -35,13 +36,19 @@ __all__ = [
     "DEFAULT_BACKOFF_S",
     "DEFAULT_RETRIES",
     "FLUSH_TIMEOUT_S",
+    "LOCK_SUFFIX",
+    "RECENT_LIMIT",
     "TMP_SUFFIX",
     "AutosaveService",
+    "RecentFiles",
     "SaveEvent",
     "SaveState",
     "atomic_write",
     "backup_path",
+    "ensure_directory",
+    "lock_path_for",
     "read_document",
+    "remove_file",
     "tmp_path_for",
 ]
 
@@ -49,6 +56,8 @@ log = logging.getLogger(__name__)
 
 TMP_SUFFIX: Final = ".tmp"
 BACKUP_SUFFIX: Final = ".bak"
+LOCK_SUFFIX: Final = ".lock"
+RECENT_LIMIT: Final = 10
 DEFAULT_RETRIES: Final = 3  # retries after the first attempt
 DEFAULT_BACKOFF_S: Final = 0.2  # first retry delay; doubles each retry
 FLUSH_TIMEOUT_S: Final = 5.0
@@ -60,6 +69,26 @@ def tmp_path_for(path: Path) -> Path:
 
 def backup_path(path: Path) -> Path:
     return path.with_name(path.name + BACKUP_SUFFIX)
+
+
+def lock_path_for(path: Path) -> Path:
+    """The lock file guarding ``path`` against a second writer: ``<file>.lock``."""
+    return path.with_name(path.name + LOCK_SUFFIX)
+
+
+def ensure_directory(directory: Path) -> None:
+    """Create ``directory`` (and parents) if missing. Raises ``OSError``."""
+    directory.mkdir(parents=True, exist_ok=True)
+
+
+def remove_file(path: Path) -> bool:
+    """Delete ``path`` if it exists. Returns False (and logs) if it could not be removed."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("could not remove %s: %s", path, exc)
+        return False
+    return True
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -248,3 +277,79 @@ class AutosaveService:
             self._on_status(event)
         except Exception:
             log.exception("autosave status callback failed")
+
+
+class RecentFiles:
+    """Most-recently-used document paths, newest first, stored as JSON in ``store``.
+
+    Paths are made absolute, duplicates are moved to the front and the list is
+    capped at ``limit``. With ``store=None`` the list lives in memory only. A
+    missing or unreadable store starts empty; write errors are logged, never
+    raised (the list is a convenience).
+    """
+
+    def __init__(self, store: Path | None, limit: int = RECENT_LIMIT) -> None:
+        self._store = store
+        self._limit = limit
+        self._paths: list[Path] = self._load()
+
+    @property
+    def store(self) -> Path | None:
+        return self._store
+
+    def paths(self) -> list[Path]:
+        return list(self._paths)
+
+    def add(self, path: Path) -> None:
+        p = self._normalize(path)
+        self._paths = [p, *(q for q in self._paths if q != p)][: self._limit]
+        self._save()
+
+    def remove(self, path: Path) -> None:
+        p = self._normalize(path)
+        if p in self._paths:
+            self._paths = [q for q in self._paths if q != p]
+            self._save()
+
+    def prune(self) -> list[Path]:
+        """Drop entries whose file no longer exists; return the remaining paths."""
+        kept = [p for p in self._paths if p.is_file()]
+        if kept != self._paths:
+            self._paths = kept
+            self._save()
+        return list(kept)
+
+    def clear(self) -> None:
+        self._paths = []
+        self._save()
+
+    @staticmethod
+    def _normalize(path: Path) -> Path:
+        return Path(os.path.abspath(Path(path).expanduser()))
+
+    def _load(self) -> list[Path]:
+        if self._store is None or not self._store.exists():
+            return []
+        try:
+            raw = json.loads(self._store.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("ignoring unreadable recent files list %s: %s", self._store, exc)
+            return []
+        if not isinstance(raw, list):
+            return []
+        paths: list[Path] = []
+        for entry in raw:
+            if isinstance(entry, str) and entry:
+                p = self._normalize(Path(entry))
+                if p not in paths:
+                    paths.append(p)
+        return paths[: self._limit]
+
+    def _save(self) -> None:
+        if self._store is None:
+            return
+        data = json.dumps([str(p) for p in self._paths], ensure_ascii=False, indent=1)
+        try:
+            atomic_write(self._store, data.encode("utf-8"))
+        except OSError as exc:
+            log.warning("could not save recent files list %s: %s", self._store, exc)

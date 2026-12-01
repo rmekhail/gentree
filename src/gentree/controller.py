@@ -30,7 +30,7 @@ from gentree.core import layout
 from gentree.core.commands import AddChildCommand, Command, RenameCommand, UndoStack
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Position
 from gentree.core.model import TreeChange
-from gentree.core.persistence import FLUSH_TIMEOUT_S, AutosaveService
+from gentree.core.persistence import FLUSH_TIMEOUT_S, AutosaveService, SaveState
 from gentree.core.schema import (
     TreeDocument,
     TreeEncodeError,
@@ -125,13 +125,48 @@ class Controller:
         check_encodable(name)
         return self.push(RenameCommand(node_id, name))
 
-    def set_document(self, document: TreeDocument) -> None:
-        """Replace the current document (fresh undo history) and redraw it."""
+    def set_document(self, document: TreeDocument, autosave: AutosaveService | None = None) -> None:
+        """Replace the current document (fresh undo history) and redraw it.
+
+        The previous autosave service (if different) is flushed and stopped;
+        ``autosave`` becomes the new document's save target (None: no autosave).
+        Switching does not save.
+        """
+        if self._autosave is not None and self._autosave is not autosave:
+            self._autosave.close(FLUSH_TIMEOUT_S)
+        self._autosave = autosave
         self._document.model.changed.disconnect(self._on_model_changed)
         self._document = document
         self._undo = UndoStack(document.model)
         document.model.changed.connect(self._on_model_changed)
         self._run_pipeline(save=False)
+
+    def save_now(self, timeout: float = FLUSH_TIMEOUT_S) -> bool:
+        """Request a save of the current state and wait for it. True if it was written."""
+        if self._autosave is None or self._document.read_only:
+            return False
+        self._run_pipeline(save=True)  # the single pipeline ends in the save request
+        if not self._autosave.flush(timeout):
+            return False
+        event = self._autosave.last_event
+        return event is not None and event.state == SaveState.SAVED
+
+    def move_autosave(self, autosave: AutosaveService, timeout: float = FLUSH_TIMEOUT_S) -> bool:
+        """Save As: write the document through ``autosave`` and keep saving there.
+
+        On success the old service is flushed and stopped and True is returned.
+        On failure ``autosave`` is stopped, the old service stays in charge and
+        False is returned. The document and its undo history are kept.
+        """
+        old = self._autosave
+        self._autosave = autosave
+        if not self.save_now(timeout):
+            autosave.close(timeout)
+            self._autosave = old
+            return False
+        if old is not None:
+            old.close(timeout)
+        return True
 
     # -------------------------------------------------------------- pipeline
     def _on_model_changed(self, change: TreeChange) -> None:

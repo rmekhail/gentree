@@ -1,17 +1,42 @@
-"""Main application window: hosts the tree view, the view actions and the
-autosave status indicator."""
+"""Main application window: hosts the tree view, the File and View menus, the
+autosave status indicator and the document's lock file.
+
+File management (M8): New, Open, Save As, Save, Open Recent. Every switch of
+document commits an open edit, flushes the old autosave, releases the old lock
+and gives the new document a fresh undo history and its own autosave session.
+A file whose ``<file>.lock`` is held by another instance opens read-only.
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Final
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QLockFile, QObject, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
-from PySide6.QtWidgets import QLabel, QMainWindow, QWidget
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QWidget,
+)
 
 from gentree.controller import Controller
-from gentree.core.persistence import FLUSH_TIMEOUT_S, AutosaveService, SaveEvent, SaveState
-from gentree.core.schema import TreeDocument, TreeEncodeError
+from gentree.core.codec import FILE_EXTENSION
+from gentree.core.persistence import (
+    FLUSH_TIMEOUT_S,
+    AutosaveService,
+    RecentFiles,
+    SaveEvent,
+    SaveState,
+    ensure_directory,
+    lock_path_for,
+    read_document,
+    remove_file,
+)
+from gentree.core.schema import InvalidTreeFile, TreeDocument, TreeEncodeError
 from gentree.ui import theme
 from gentree.ui.tree_scene import TreeScene
 from gentree.ui.tree_view import TreeView
@@ -21,6 +46,57 @@ STATUS_SAVING = "Saving\u2026"
 STATUS_SAVED = "Saved"
 STATUS_FAILED = "Save failed"
 STATUS_NOT_SAVED = "Autosave off"
+FILE_FILTER: Final = f"Gentree trees (*{FILE_EXTENSION})"
+READ_ONLY_LOCKED: Final = "Read-only: this tree is open in another Gentree window"
+READ_ONLY_NEWER: Final = "Read-only: this tree was made by a newer version of Gentree"
+READ_ONLY_NO_ACCESS: Final = "Read-only: this folder cannot be written to"
+READ_ONLY_TITLE_SUFFIX: Final = " [Read-only]"
+
+
+class FileDialogs:
+    """The modal dialogs used by file actions. Tests replace this object."""
+
+    def open_path(self, parent: QWidget, start: Path | None) -> Path | None:
+        name, _ = QFileDialog.getOpenFileName(
+            parent, "Open Tree", str(start) if start else "", FILE_FILTER
+        )
+        return Path(name) if name else None
+
+    def save_path(self, parent: QWidget, suggested: Path | None) -> Path | None:
+        name, _ = QFileDialog.getSaveFileName(
+            parent, "Save Tree As", str(suggested) if suggested else "", FILE_FILTER
+        )
+        return Path(name) if name else None
+
+    def error(self, parent: QWidget, title: str, text: str) -> None:
+        QMessageBox.critical(parent, title, text)
+
+    def warning(self, parent: QWidget, title: str, text: str) -> None:
+        QMessageBox.warning(parent, title, text)
+
+    def confirm(self, parent: QWidget, title: str, text: str) -> bool:
+        answer = QMessageBox.question(parent, title, text)
+        return answer == QMessageBox.StandardButton.Yes
+
+
+def try_lock(path: Path) -> tuple[QLockFile | None, str | None]:
+    """Take ``<path>.lock``. Returns ``(lock, None)`` or ``(None, read-only reason)``.
+
+    Age-based staleness is disabled (``setStaleLockTime(0)``): a lock is only
+    stale when the process that wrote it is gone, which QLockFile detects from
+    the PID/host recorded in the file, so a crashed instance never blocks.
+    """
+    try:
+        ensure_directory(path.parent)
+    except OSError:
+        return None, READ_ONLY_NO_ACCESS
+    lock = QLockFile(str(lock_path_for(path)))
+    lock.setStaleLockTime(0)
+    if lock.tryLock(0):
+        return lock, None
+    if lock.error() == QLockFile.LockError.LockFailedError:
+        return None, READ_ONLY_LOCKED
+    return None, READ_ONLY_NO_ACCESS
 
 
 class SaveStatusBridge(QObject):
@@ -41,8 +117,11 @@ class MainWindow(QMainWindow):
 
     With no ``document`` a new one (a single empty root) is created, centred
     and with its root in edit mode; a loaded one restores its saved view.
-    With an ``autosave_path`` (and a writable document) every action is
-    autosaved there; the status bar shows the save state.
+    ``autosave_path`` is the file the document lives in: its lock is taken
+    and, for a writable document, every action is autosaved there (the status
+    bar shows the save state). ``untitled_path`` is where untitled documents
+    live (New); ``recent`` is the recent files list; ``dialogs`` provides the
+    modal dialogs.
     """
 
     def __init__(
@@ -50,6 +129,10 @@ class MainWindow(QMainWindow):
         document: TreeDocument | None = None,
         parent: QWidget | None = None,
         autosave_path: Path | None = None,
+        *,
+        untitled_path: Path | None = None,
+        recent: RecentFiles | None = None,
+        dialogs: FileDialogs | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(theme.WINDOW_TITLE)
@@ -57,22 +140,29 @@ class MainWindow(QMainWindow):
 
         self._restore_view = document is not None
         doc = document if document is not None else TreeDocument.new()
+        self.untitled_path = untitled_path
+        self.recent = recent if recent is not None else RecentFiles(None)
+        self.dialogs = dialogs if dialogs is not None else FileDialogs()
+        self.file_path: Path | None = None
+        self.read_only_reason: str | None = None
+        self._lock: QLockFile | None = None
         self.scene = TreeScene(parent=self)
         self.view = TreeView(self.scene, self)
         self.setCentralWidget(self.view)
+        self.read_only_label = QLabel("", self)
+        self.read_only_label.setVisible(False)
+        self.statusBar().addPermanentWidget(self.read_only_label)
         self.save_status = QLabel(STATUS_NOT_SAVED, self)
         self.statusBar().addPermanentWidget(self.save_status)
         self._save_failed = False
         self._finished = False
         self._status_bridge = SaveStatusBridge(self)
         self._status_bridge.received.connect(self._on_save_event)
-        autosave: AutosaveService | None = None
-        if autosave_path is not None and not doc.read_only:
-            autosave = AutosaveService(autosave_path, on_status=self._status_bridge.post)
-            self.save_status.setText("")
+        autosave = self._prepare(doc, autosave_path)
         self.controller = Controller(
             doc, self.scene, autosave=autosave, view_state=self.view.view_state
         )
+        self._build_file_menu()
 
         view_menu = self.menuBar().addMenu("&View")
         self.fit_action = QAction("&Fit to Window", self)
@@ -155,18 +245,243 @@ class MainWindow(QMainWindow):
             self.save_status.setText(STATUS_SAVING)
 
     def finish(self, timeout: float = FLUSH_TIMEOUT_S) -> bool:
-        """Commit an open edit, then flush autosave (at most ``timeout`` s). Idempotent."""
+        """Commit an open edit, flush autosave (at most ``timeout`` s), release the lock.
+
+        Idempotent.
+        """
         if self._finished:
             return True
         self._finished = True
         # Order matters: the commit's save request must be part of the flush.
         self.scene.commit_edit()
-        return self.controller.shutdown(timeout)
+        done = self.controller.shutdown(timeout)
+        self._release_lock()
+        return done
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
         # Closing is the last focus loss: commit an open edit, then flush to disk.
         self.finish()
         super().closeEvent(event)
+
+    # ------------------------------------------------------- file management
+    @property
+    def is_untitled(self) -> bool:
+        return self.file_path is None or self.file_path == self.untitled_path
+
+    @property
+    def holds_lock(self) -> bool:
+        return self._lock is not None
+
+    def _build_file_menu(self) -> None:
+        menu = self.menuBar().addMenu("&File")
+        self.new_action = QAction("&New", self)
+        self.new_action.setShortcut(QKeySequence.StandardKey.New)
+        self.new_action.triggered.connect(self.new_document)
+        self.open_action = QAction("&Open\u2026", self)
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.open_action.triggered.connect(self.open_document)
+        self.recent_menu = QMenu("Open &Recent", self)
+        self.recent_menu.aboutToShow.connect(self.rebuild_recent_menu)
+        self.save_action = QAction("&Save", self)
+        self.save_action.setShortcut(QKeySequence.StandardKey.Save)
+        self.save_action.triggered.connect(self.save)
+        self.save_as_action = QAction("Save &As\u2026", self)
+        self.save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.save_as_action.triggered.connect(self.save_as)
+        menu.addAction(self.new_action)
+        menu.addAction(self.open_action)
+        menu.addMenu(self.recent_menu)
+        menu.addSeparator()
+        menu.addAction(self.save_action)
+        menu.addAction(self.save_as_action)
+        for action in (self.new_action, self.open_action, self.save_action, self.save_as_action):
+            self.addAction(action)
+        self.rebuild_recent_menu()
+
+    def rebuild_recent_menu(self) -> None:
+        """Refill Open Recent (entries whose file is gone are pruned)."""
+        self.recent_menu.clear()
+        paths = self.recent.prune()
+        for i, path in enumerate(paths, start=1):
+            action = self.recent_menu.addAction(f"&{i} {path.name}")
+            action.setToolTip(str(path))
+            action.setData(str(path))
+            action.triggered.connect(lambda _checked=False, p=path: self.open_document(p))
+        if paths:
+            self.recent_menu.addSeparator()
+        clear = self.recent_menu.addAction("Clear List")
+        clear.setEnabled(bool(paths))
+        clear.triggered.connect(self._clear_recent)
+
+    def _clear_recent(self) -> None:
+        self.recent.clear()
+        self.rebuild_recent_menu()
+
+    def _prepare(self, doc: TreeDocument, path: Path | None) -> AutosaveService | None:
+        """Lock ``path`` for ``doc`` and create its autosave service (None if read-only)."""
+        self._release_lock()
+        self.file_path = path
+        reason: str | None = None
+        if doc.read_only:
+            reason = READ_ONLY_NEWER  # newer file version (schema); no lock is taken
+        elif path is not None:
+            self._lock, reason = try_lock(path)
+            if reason is not None:
+                doc.read_only = True
+        self.read_only_reason = reason
+        self._save_failed = False
+        service: AutosaveService | None = None
+        if path is not None and not doc.read_only:
+            service = AutosaveService(path, on_status=self._status_bridge.post)
+        self.save_status.setText("" if service is not None else STATUS_NOT_SAVED)
+        self.save_status.setToolTip("")
+        self._update_document_indicators(doc)
+        return service
+
+    def _update_document_indicators(self, doc: TreeDocument) -> None:
+        reason = self.read_only_reason
+        self.read_only_label.setText(reason or "")
+        self.read_only_label.setVisible(reason is not None)
+        title = theme.WINDOW_TITLE
+        if not self.is_untitled and self.file_path is not None:
+            title = f"{self.file_path.name} \u2014 {theme.WINDOW_TITLE}"
+        if doc.read_only:
+            title += READ_ONLY_TITLE_SUFFIX
+        self.setWindowTitle(title)
+
+    def _release_lock(self) -> None:
+        if self._lock is not None:
+            self._lock.unlock()
+            self._lock = None
+
+    def _switch_to(self, doc: TreeDocument, path: Path | None, fresh: bool) -> None:
+        """Show ``doc`` (stored at ``path``): commit, flush, unlock, then attach."""
+        self.scene.commit_edit()
+        self.controller.shutdown()  # flush the old document's autosave
+        self._release_lock()
+        service = self._prepare(doc, path)
+        self.scene.clearSelection()
+        self.controller.set_document(doc, autosave=service)
+        self._restore_view = not fresh
+        self._apply_initial_view()
+        if fresh:
+            self.edit_node(doc.model.root_id)
+
+    def _is_blank(self) -> bool:
+        model = self.controller.document.model
+        return len(model) == 1 and model.root.name == ""
+
+    def new_document(self) -> bool:
+        """File > New: a blank untitled tree (written to the untitled file at once).
+
+        Discarding a non-blank untitled tree asks first; the discarded content
+        survives once in ``untitled.gtree.bak``.
+        """
+        self.scene.commit_edit()
+        if (
+            self.is_untitled
+            and not self.controller.document.read_only
+            and not self._is_blank()
+            and not self.dialogs.confirm(
+                self, "New Tree", "Discard the current untitled tree and start a new one?"
+            )
+        ):
+            return False
+        self._switch_to(TreeDocument.new(), self.untitled_path, fresh=True)
+        self.controller.save_now()  # the untitled file now holds the blank tree
+        return True
+
+    def open_document(self, path: Path | None = None) -> bool:
+        """File > Open (or a recent file). Errors leave the current document untouched."""
+        if path is None:
+            start = self.file_path.parent if self.file_path and not self.is_untitled else None
+            path = self.dialogs.open_path(self, start)
+            if path is None:
+                return False
+        path = Path(path)
+        if self.file_path is not None and path.resolve() == self.file_path.resolve():
+            return True  # already open here
+        try:
+            doc = read_document(path)
+        except FileNotFoundError:
+            self.recent.remove(path)
+            self.dialogs.error(self, "Open Tree", f"The file {path} does not exist.")
+            return False
+        except PermissionError:
+            self.dialogs.error(self, "Open Tree", f"You do not have permission to read {path}.")
+            return False
+        except OSError as exc:
+            self.dialogs.error(self, "Open Tree", f"Could not read {path}: {exc.strerror or exc}")
+            return False
+        except InvalidTreeFile as exc:
+            self.dialogs.error(self, "Open Tree", f"Could not open {path.name}: {exc}")
+            return False
+        self._switch_to(doc, path, fresh=False)
+        self.recent.add(path)
+        if self.read_only_reason is not None:
+            self.dialogs.warning(self, "Opened Read-only", self.read_only_reason)
+        return True
+
+    def save(self) -> bool:
+        """File > Save (Ctrl+S): everything is autosaved, so this writes now and
+        confirms; untitled or read-only trees go to Save As."""
+        if self.is_untitled or self.controller.document.read_only:
+            return self.save_as()
+        self.scene.commit_edit()
+        ok = self.controller.save_now()
+        if ok:
+            self.statusBar().showMessage("All changes saved", NAME_ERROR_MESSAGE_MS)
+        return ok
+
+    def save_as(self, path: Path | None = None) -> bool:
+        """File > Save As: write the tree to a new file and keep autosaving there."""
+        if self.read_only_reason == READ_ONLY_NEWER:
+            self.dialogs.error(
+                self,
+                "Save As",
+                "This tree was made by a newer version of Gentree and cannot be saved "
+                "by this version.",
+            )
+            return False
+        if path is None:
+            suggested = None if self.is_untitled else self.file_path
+            path = self.dialogs.save_path(self, suggested)
+            if path is None:
+                return False
+        path = Path(path)
+        if path.suffix != FILE_EXTENSION:
+            path = path.with_name(path.name + FILE_EXTENSION)
+        self.scene.commit_edit()
+        doc = self.controller.document
+        if self.file_path is not None and path.resolve() == self.file_path.resolve():
+            return self.save()
+        lock, reason = try_lock(path)
+        if lock is None:
+            self.dialogs.error(self, "Save As", f"Cannot save to {path.name}. {reason}.")
+            return False
+        was_read_only, old_title = doc.read_only, doc.title
+        doc.read_only = False
+        doc.title = path.stem
+        service = AutosaveService(path, on_status=self._status_bridge.post)
+        if not self.controller.move_autosave(service):
+            lock.unlock()
+            doc.read_only, doc.title = was_read_only, old_title
+            error = service.last_event.error if service.last_event else None
+            self.dialogs.error(self, "Save As", f"Could not save {path.name}: {error}")
+            return False
+        # Only the instance that owns the untitled file (holds its lock) clears it;
+        # a read-only second instance must not delete the other instance's work.
+        old_untitled = self.is_untitled and self.file_path is not None and self.holds_lock
+        old_path = self.file_path
+        self._release_lock()
+        self._lock = lock
+        self.file_path = path
+        self.read_only_reason = None
+        if old_untitled and old_path is not None:
+            remove_file(old_path)  # the next launch starts a fresh untitled tree
+        self.recent.add(path)
+        self._update_document_indicators(doc)
+        return True
 
     def _apply_initial_view(self) -> None:
         if self._restore_view:

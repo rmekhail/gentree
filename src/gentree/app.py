@@ -13,12 +13,13 @@ from PySide6.QtWidgets import QApplication
 
 from gentree import __version__
 from gentree.core.codec import FILE_EXTENSION
-from gentree.core.persistence import read_document
+from gentree.core.persistence import RecentFiles, read_document
 from gentree.core.schema import InvalidTreeFile, TreeDocument
 from gentree.ui.main_window import MainWindow
 
 APP_NAME = "Gentree"
 UNTITLED_STEM = "untitled"
+RECENT_STORE_NAME = "recent.json"
 DATA_DIR_ENV = "GENTREE_DATA_DIR"
 """Overrides the app-data directory (tests / portable runs; not a user setting)."""
 
@@ -64,7 +65,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the Gentree desktop app and return the process exit code."""
     app = create_app(argv)
     path = untitled_path()
-    window = MainWindow(load_untitled(path), autosave_path=path)
+    recent = RecentFiles(data_dir() / RECENT_STORE_NAME)
+    # Reopen the previous untitled tree. If another instance holds its lock,
+    # the window shows it read-only.
+    window = MainWindow(load_untitled(path), autosave_path=path, untitled_path=path, recent=recent)
     window.show()
     code = app.exec()
     window.finish()  # in case the loop ended without a close event

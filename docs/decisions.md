@@ -334,3 +334,64 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   `python -m gentree` subprocess test also sets it to its own `tmp_path` and asserts that
   the resolved path is inside it and that nothing was written. HOME/XDG redirection is not
   used because it does not affect macOS `AppDataLocation`.
+
+## M8: File management
+- **File menu:** New (Ctrl+N), Open… (Ctrl+O), Open Recent (submenu), Save (Ctrl+S) and
+  Save As… (Ctrl+Shift+S). Everything is autosaved, so **Save** commits an open edit,
+  writes now and confirms in the status bar. For an untitled or read-only tree, Save
+  runs Save As instead.
+- **Document location:** `MainWindow(document, autosave_path=..., untitled_path=...,
+  recent=..., dialogs=...)`. `autosave_path` is the file the document lives in.
+  `untitled_path` (passed in by `app.main`) marks the untitled file. Without it, New makes
+  an unsaved in-memory tree (used only in tests).
+- **Switching documents** (New, Open, a recent file): commit any open edit, flush and stop
+  the old autosave (`Controller.shutdown`), release the old lock, take the new lock, create
+  a new `AutosaveService` (a fresh `.bak` session), then `Controller.set_document(doc,
+  autosave)`, which gives a fresh undo history and a full redraw. Switching does not save.
+  Opening the file that is already open does nothing.
+- **Save As:** commit the open edit, lock the target (refused if another instance holds
+  it), then `Controller.move_autosave(new_service)`. That writes the current state through
+  the normal pipeline (`save_now` runs `_run_pipeline(save=True)`, so `_request_save`
+  stays the only place a save is requested) and waits for it. On success the old service
+  is stopped and later actions autosave to the new file. The document title becomes the
+  file stem, and undo history is kept. On failure (after the 3 retries) the old path, lock
+  and service stay in charge and an error is shown. A `.gtree` extension is appended when
+  missing.
+  - **Untitled file after Save As:** when the untitled tree is saved under a name,
+    `untitled.gtree` is deleted so the next launch starts fresh; its `.bak` stays. Only the
+    instance that holds the untitled lock deletes it. A read-only second instance that
+    uses Save As never removes the other instance's file.
+- **New:** creates a blank tree at the untitled path and writes it immediately, so the
+  file matches what is shown. If the current tree is a non-blank untitled tree, the user
+  is asked first, and the discarded content survives once in `untitled.gtree.bak` (the new
+  session's backup). New from a named file asks nothing; that file is already saved.
+- **Lock files:** `QLockFile` on `<file>.lock` lives in the UI layer (`try_lock` in
+  `main_window.py`), and `persistence.lock_path_for` names the file.
+  - `setStaleLockTime(0)` turns off age-based staleness, so a long session never loses its
+    lock. A lock is stale only when the process recorded in it is gone, which QLockFile
+    checks via PID and hostname. A crashed instance's lock is therefore taken over
+    automatically.
+  - The lock is released on close (`finish`), on switching and after Save As.
+  - If the lock is held by another instance, the document opens **read-only**: no edits, no
+    autosave, no lock held. A permanent status-bar label explains why and the title gets
+    ` [Read-only]`. Opening such a file through Open or a recent file also shows a warning
+    dialog.
+  - At start-up (`app.main` reopening `untitled.gtree`) there is no modal dialog, only the
+    label and the title. If the untitled file's folder cannot be created or written, the
+    tree is read-only with its own reason.
+  - Save As from a lock-read-only tree writes a writable copy elsewhere.
+- **Newer file versions** (M2: `read_only` plus a warning) open read-only with a warning.
+  No lock is taken and the file is never written. Save As is refused, because this version
+  would drop data it does not understand.
+- **Errors:** Open reads and validates the file before anything changes. Missing files,
+  permission errors, other `OSError`s and `InvalidTreeFile` show a readable error and leave
+  the current document, lock, autosave and undo history untouched. A missing file is also
+  removed from the recent list.
+- **Recent files:** `core.persistence.RecentFiles`, stored as JSON in
+  `data_dir()/recent.json` rather than in QSettings, so `GENTREE_DATA_DIR` isolates it and
+  tests never touch the user's settings. Paths are absolute and newest first, re-opening
+  moves an entry to the front, and the list is capped at 10. Entries whose file is gone are
+  pruned when the menu is shown. An unreadable store starts empty, and write errors are
+  logged, never raised. Only named files are listed (never the untitled file).
+- **Dialogs:** all modal dialogs go through a `FileDialogs` object (`QFileDialog` and
+  `QMessageBox` by default). Tests inject a scripted fake, so no real dialog is ever shown.

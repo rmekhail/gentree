@@ -7,26 +7,31 @@ import random
 import subprocess
 import sys
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QLockFile, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QFocusEvent, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import QApplication, QWidget
 from pytestqt.qtbot import QtBot
 
+from gentree.app import load_untitled
 from gentree.controller import Controller
-from gentree.core.commands import AddChildCommand, RenameCommand
+from gentree.core.codec import BsonCodec
+from gentree.core.commands import AddChildCommand, RenameCommand, UndoStack
 from gentree.core.layout import clamp_size, compute
 from gentree.core.persistence import (
     AutosaveService,
+    RecentFiles,
     SaveEvent,
     SaveState,
     backup_path,
     read_document,
 )
-from gentree.core.schema import FileDict, TreeDocument, ViewState, load_document
-from gentree.ui.main_window import MainWindow
+from gentree.core.schema import FileDict, TreeDocument, ViewState, dump_document, load_document
+from gentree.ui import main_window as main_window_module
+from gentree.ui.main_window import READ_ONLY_LOCKED, READ_ONLY_NEWER, FileDialogs, MainWindow
 from gentree.ui.node_item import NodeItem, OverlayButton
 from gentree.ui.tree_scene import TreeScene
 
@@ -1236,3 +1241,459 @@ def test_untitled_path_and_reopen(qtbot: QtBot, tmp_path: Path) -> None:
     doc = load_untitled(path)
     assert doc is not None and doc.model.root.name == "Kept"
     assert backup_path(path).read_bytes() == b"garbage"  # pre-session file kept once
+
+
+# --------------------------------------------------------------------- M8
+
+
+class FakeDialogs(FileDialogs):
+    """Scripted dialogs: never shows anything modal."""
+
+    def __init__(self) -> None:
+        self.open_answers: list[Path | None] = []
+        self.save_answers: list[Path | None] = []
+        self.confirm_answers: list[bool] = []
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.confirms: list[str] = []
+
+    def open_path(self, parent: QWidget, start: Path | None) -> Path | None:
+        return self.open_answers.pop(0)
+
+    def save_path(self, parent: QWidget, suggested: Path | None) -> Path | None:
+        return self.save_answers.pop(0)
+
+    def error(self, parent: QWidget, title: str, text: str) -> None:
+        self.errors.append(text)
+
+    def warning(self, parent: QWidget, title: str, text: str) -> None:
+        self.warnings.append(text)
+
+    def confirm(self, parent: QWidget, title: str, text: str) -> bool:
+        self.confirms.append(text)
+        return self.confirm_answers.pop(0)
+
+
+def files_window(
+    qtbot: QtBot, data: Path, document: TreeDocument | None = None, path: Path | None = None
+) -> MainWindow:
+    untitled = data / "untitled.gtree"
+    w = MainWindow(
+        document,
+        autosave_path=path or untitled,
+        untitled_path=untitled,
+        recent=RecentFiles(data / "recent.json"),
+        dialogs=FakeDialogs(),
+    )
+    qtbot.addWidget(w)
+    w.resize(900, 600)
+    w.show()
+    qtbot.waitExposed(w)
+    w.activateWindow()
+    return w
+
+
+def fake(w: MainWindow) -> FakeDialogs:
+    assert isinstance(w.dialogs, FakeDialogs)
+    return w.dialogs
+
+
+def write_tree(path: Path, *names: str, version: int | None = None) -> TreeDocument:
+    doc = TreeDocument.new()
+    stack = UndoStack(doc.model)
+    stack.push(RenameCommand(doc.model.root_id, names[0]))
+    for name in names[1:]:
+        stack.push(AddChildCommand(doc.model.root_id, name))
+    snap = dump_document(doc)
+    if version is not None:
+        snap["version"] = version
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(BsonCodec().encode(snap))
+    return doc
+
+
+def names(doc: TreeDocument) -> list[str]:
+    return [doc.model.node(n).name for n in doc.model.iter_preorder()]
+
+
+def lock_is_free(path: Path) -> bool:
+    lock = QLockFile(str(path) + ".lock")
+    lock.setStaleLockTime(0)
+    if lock.tryLock(0):
+        lock.unlock()
+        return True
+    return False
+
+
+@pytest.fixture
+def data(tmp_path: Path) -> Path:
+    return tmp_path / "data"
+
+
+def test_file_menu_actions_and_shortcuts(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    menus = [a.text().replace("&", "") for a in w.menuBar().actions()]
+    assert menus[0] == "File"
+    assert w.new_action.shortcut() == QKeySequence(QKeySequence.StandardKey.New)
+    assert w.open_action.shortcut() == QKeySequence(QKeySequence.StandardKey.Open)
+    assert w.save_action.shortcut() == QKeySequence(QKeySequence.StandardKey.Save)
+    assert w.save_as_action.shortcut() == QKeySequence("Ctrl+Shift+S")
+    assert w.windowTitle() == "Gentree"
+    assert w.is_untitled and w.holds_lock
+
+
+def test_untitled_save_as_moves_and_keeps_autosaving(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    w = files_window(qtbot, data)
+    untitled = data / "untitled.gtree"
+    type_text(w, "Adam")
+    press(w, Qt.Key.Key_Tab)  # commits root, adds a child
+    type_text(w, "Seth")  # left open: Save As must commit it first
+    target = tmp_path / "docs" / "family"
+    fake(w).save_answers.append(target)
+    assert w.save_as()
+    saved = target.with_suffix(".gtree")
+    assert w.file_path == saved and not w.is_untitled
+    assert names(read_document(saved)) == ["Adam", "Seth"]
+    assert not untitled.exists()  # next launch starts fresh
+    assert w.windowTitle() == "family.gtree — Gentree"
+    assert lock_is_free(untitled) and not lock_is_free(saved)
+    assert w.recent.paths() == [saved]
+    assert w.controller.undo_stack.undo_count == 3  # history kept across Save As
+    # later actions autosave to the new file, never to untitled
+    w.add_child(w.controller.document.model.root_id)
+    press(w, Qt.Key.Key_Escape)
+    service = w.controller.autosave
+    assert service is not None and service.path == saved and service.flush(5)
+    assert len(read_document(saved).model) == 3
+    assert not untitled.exists()
+    assert read_document(saved).title == "family"
+
+
+def test_save_as_cancel_and_locked_target(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w = files_window(qtbot, data)
+    fake(w).save_answers.append(None)
+    assert not w.save_as()
+    other = tmp_path / "busy.gtree"
+    holder = QLockFile(str(other) + ".lock")
+    assert holder.tryLock(0)
+    try:
+        assert not w.save_as(other)
+        assert "open in another" in fake(w).errors[-1]
+        assert w.is_untitled and w.holds_lock
+    finally:
+        holder.unlock()
+
+
+def test_save_as_write_failure_keeps_old_target(
+    qtbot: QtBot, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gentree.core import persistence
+
+    w = files_window(qtbot, data)
+    type_text(w, "Keep")
+    press(w, Qt.Key.Key_Return)
+    real = persistence.atomic_write
+    bad = tmp_path / "bad.gtree"
+
+    def refuse(path: Path, data_: bytes) -> None:
+        if path == bad:
+            raise PermissionError("denied")
+        real(path, data_)
+
+    monkeypatch.setattr(persistence, "atomic_write", refuse)
+    monkeypatch.setattr(
+        main_window_module, "AutosaveService", partial(AutosaveService, sleep=lambda _s: None)
+    )
+    assert not w.save_as(bad)
+    assert "denied" in fake(w).errors[-1]
+    assert w.is_untitled and lock_is_free(bad)
+    w.controller.rename(w.controller.document.model.root_id, "Still untitled")
+    service = w.controller.autosave
+    assert service is not None and service.flush(5)
+    assert names(read_document(data / "untitled.gtree")) == ["Still untitled"]
+
+
+def test_ctrl_s_saves_named_and_save_as_for_untitled(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    w = files_window(qtbot, data)
+    fake(w).save_answers.append(None)
+    assert not w.save()  # untitled -> Save As (cancelled here)
+    assert w.save_as(tmp_path / "n.gtree")
+    type_text(w, "x")  # nothing in edit; F2 then type
+    press(w, Qt.Key.Key_F2)
+    type_text(w, "Named")
+    assert w.save()  # commits the edit and writes now
+    assert names(read_document(tmp_path / "n.gtree")) == ["Named"]
+
+
+def test_open_switches_document_cleanly(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other.gtree"
+    write_tree(other, "אברהם", "张")
+    w = files_window(qtbot, data)
+    old_scene_ids = set(w.scene.node_items())
+    type_text(w, "Typed")  # open edit: committed and flushed before switching
+    fake(w).open_answers.append(other)
+    assert w.open_document()
+    assert names(read_document(data / "untitled.gtree")) == ["Typed"]
+    assert lock_is_free(data / "untitled.gtree") and not lock_is_free(other)
+    assert names(w.controller.document) == ["אברהם", "张"]
+    assert w.controller.undo_stack.undo_count == 0  # fresh history
+    assert not set(w.scene.node_items()) & old_scene_ids
+    assert w.scene.editing_node_id is None
+    assert w.file_path == other and w.recent.paths() == [other]
+    assert w.windowTitle() == "other.gtree — Gentree"
+    assert_scene_matches_model(w.controller)
+    w.add_child(w.controller.document.model.root_id)
+    press(w, Qt.Key.Key_Escape)
+    service = w.controller.autosave
+    assert service is not None and service.path == other and service.flush(5)
+    assert len(read_document(other).model) == 3
+    assert names(read_document(Path(str(other) + ".bak"))) == ["אברהם", "张"]
+    # opening the same file again is a no-op
+    assert w.open_document(other)
+    assert w.controller.undo_stack.undo_count == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "fragment"),
+    [
+        (b"garbage", "damaged"),
+        (b"", "empty"),
+    ],
+)
+def test_open_invalid_file_leaves_state_untouched(
+    qtbot: QtBot, data: Path, tmp_path: Path, content: bytes, fragment: str
+) -> None:
+    w = files_window(qtbot, data)
+    type_text(w, "Mine")
+    press(w, Qt.Key.Key_Return)
+    doc = w.controller.document
+    bad = tmp_path / "bad.gtree"
+    bad.write_bytes(content)
+    assert not w.open_document(bad)
+    assert fragment in fake(w).errors[-1] and "bad.gtree" in fake(w).errors[-1]
+    assert w.controller.document is doc and names(doc) == ["Mine"]
+    assert w.is_untitled and w.holds_lock and w.controller.autosave is not None
+    assert w.controller.undo_stack.undo_count == 1
+    assert w.recent.paths() == []
+
+
+def test_open_structurally_invalid_file(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w = files_window(qtbot, data)
+    bad = tmp_path / "two_roots.gtree"
+    doc = write_tree(bad, "a", "b")
+    snap = dump_document(doc)
+    snap["nodes"][1]["parent_id"] = None
+    bad.write_bytes(BsonCodec().encode(snap))
+    assert not w.open_document(bad)
+    assert fake(w).errors and "two_roots.gtree" in fake(w).errors[-1]
+    assert w.is_untitled
+
+
+def test_open_missing_file_prunes_recent(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w = files_window(qtbot, data)
+    gone = tmp_path / "gone.gtree"
+    w.recent.add(gone)
+    assert not w.open_document(gone)
+    assert "does not exist" in fake(w).errors[-1]
+    assert w.recent.paths() == []
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions")
+def test_open_unreadable_file(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w = files_window(qtbot, data)
+    secret = tmp_path / "secret.gtree"
+    write_tree(secret, "s")
+    secret.chmod(0)
+    try:
+        assert not w.open_document(secret)
+    finally:
+        secret.chmod(0o644)
+    assert "permission" in fake(w).errors[-1]
+    assert w.is_untitled
+
+
+def test_open_newer_version_read_only(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    newer = tmp_path / "newer.gtree"
+    write_tree(newer, "Future")
+    raw = BsonCodec().decode(newer.read_bytes())
+    raw["version"] = 99
+    newer.write_bytes(BsonCodec().encode(raw))
+    w = files_window(qtbot, data)
+    assert w.open_document(newer)
+    assert w.controller.document.read_only
+    assert "newer version" in fake(w).warnings[-1]
+    assert w.read_only_label.isVisible() or not w.isVisible()
+    assert w.read_only_label.text() == READ_ONLY_NEWER
+    assert w.windowTitle().endswith("[Read-only]")
+    assert w.controller.autosave is None and not w.holds_lock
+    assert lock_is_free(newer)
+    assert w.add_child(w.controller.document.model.root_id) is None
+    w.edit_node(w.controller.document.model.root_id)
+    assert w.scene.editing_node_id is None
+    assert not w.save_as(tmp_path / "copy.gtree")
+    assert not (tmp_path / "copy.gtree").exists()
+    raw_after = BsonCodec().decode(newer.read_bytes())
+    assert raw_after["version"] == 99  # never rewritten
+
+
+def test_second_instance_in_process_is_read_only(qtbot: QtBot, data: Path) -> None:
+    write_tree(data / "untitled.gtree", "Shared")
+    first = files_window(qtbot, data, load_untitled(data / "untitled.gtree"))
+    second = files_window(qtbot, data, load_untitled(data / "untitled.gtree"))
+    assert not first.controller.document.read_only and first.holds_lock
+    assert second.controller.document.read_only and not second.holds_lock
+    assert second.read_only_reason == READ_ONLY_LOCKED
+    assert second.read_only_label.text() == READ_ONLY_LOCKED
+    assert second.windowTitle() == "Gentree [Read-only]"
+    assert second.controller.autosave is None
+    assert names(second.controller.document) == ["Shared"]
+    # the read-only copy can be saved elsewhere and becomes writable there
+    target = data.parent / "copy.gtree"
+    assert second.save_as(target)
+    assert not second.controller.document.read_only and second.holds_lock
+    assert second.read_only_label.isHidden()
+    assert names(read_document(target)) == ["Shared"]
+    assert (data / "untitled.gtree").exists()  # the other instance's untitled is untouched
+    first.close()
+    assert lock_is_free(data / "untitled.gtree")
+    assert not Path(str(data / "untitled.gtree") + ".lock").exists()
+
+
+def test_open_file_locked_by_other_window(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    shared = tmp_path / "shared.gtree"
+    write_tree(shared, "S")
+    first = files_window(qtbot, data)
+    assert first.open_document(shared)
+    second = files_window(qtbot, tmp_path / "data2")
+    assert second.open_document(shared)
+    assert second.controller.document.read_only
+    assert READ_ONLY_LOCKED in fake(second).warnings
+    first.close()
+    third = files_window(qtbot, tmp_path / "data3")
+    assert third.open_document(shared)
+    assert not third.controller.document.read_only
+
+
+LOCK_HOLDER = """
+import sys
+from pathlib import Path
+from gentree.app import create_app, untitled_path
+from gentree.ui.main_window import MainWindow
+app = create_app(sys.argv)
+path = untitled_path()
+w = MainWindow(None, autosave_path=path, untitled_path=path)
+print("LOCKED" if w.holds_lock else "NOLOCK", flush=True)
+sys.stdin.readline()
+"""
+
+
+def test_second_instance_subprocess_and_stale_lock(qtbot: QtBot, tmp_path: Path) -> None:
+    """Another process holds the untitled lock: we open read-only. After that
+    process is SIGKILLed its stale lock is recovered."""
+    data = tmp_path / "shared-data"
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "PYTHONPATH": os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH", "")) if p),
+        "GENTREE_DATA_DIR": str(data),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-c", LOCK_HOLDER],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == b"LOCKED"
+        second = files_window(qtbot, data)
+        assert second.controller.document.read_only
+        assert second.read_only_reason == READ_ONLY_LOCKED
+        second.close()
+    finally:
+        proc.kill()  # crash: the lock file stays behind
+        proc.wait(10)
+    assert Path(str(data / "untitled.gtree") + ".lock").exists()
+    third = files_window(qtbot, data)
+    assert not third.controller.document.read_only and third.holds_lock
+
+
+def test_new_from_named_and_from_untitled(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w = files_window(qtbot, data)
+    type_text(w, "Draft")
+    press(w, Qt.Key.Key_Return)
+    # untitled with content: asks first
+    fake(w).confirm_answers.append(False)
+    assert not w.new_document()
+    assert names(w.controller.document) == ["Draft"]
+    fake(w).confirm_answers.append(True)
+    assert w.new_document()
+    assert names(w.controller.document) == [""]
+    assert w.scene.editing_node_id == w.controller.document.model.root_id
+    assert w.controller.undo_stack.undo_count == 0
+    untitled = data / "untitled.gtree"
+    assert names(read_document(untitled)) == [""]
+    assert names(read_document(Path(str(untitled) + ".bak"))) == ["Draft"]
+    # from a named file: no question, the named file stays as it was
+    named = tmp_path / "named.gtree"
+    write_tree(named, "Named")
+    assert w.open_document(named)
+    asked = len(fake(w).confirms)
+    assert w.new_document()
+    assert len(fake(w).confirms) == asked
+    assert w.is_untitled and lock_is_free(named)
+    assert names(read_document(named)) == ["Named"]
+
+
+def test_new_blank_untitled_does_not_ask(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    assert w.new_document()
+    assert fake(w).confirms == []
+
+
+def test_recent_menu(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    a, b = tmp_path / "a.gtree", tmp_path / "b.gtree"
+    write_tree(a, "A")
+    write_tree(b, "B")
+    w = files_window(qtbot, data)
+    assert w.open_document(a)
+    assert w.open_document(b)
+    assert w.open_document(a)
+    assert w.recent.paths() == [a, b]
+    assert RecentFiles(data / "recent.json").paths() == [a, b]  # stored under data_dir
+    b.unlink()
+    w.rebuild_recent_menu()
+    entries = [act for act in w.recent_menu.actions() if act.data()]
+    assert [Path(act.data()) for act in entries] == [a]
+    assert w.recent.paths() == [a]
+    w.new_document()
+    entries[0].trigger()
+    assert w.file_path == a
+    clear = next(act for act in w.recent_menu.actions() if act.text() == "Clear List")
+    clear.trigger()
+    assert w.recent.paths() == []
+
+
+def test_startup_reopens_untitled(qtbot: QtBot, data: Path) -> None:
+    from gentree import app
+
+    write_tree(data / "untitled.gtree", "Yesterday")
+    doc = app.load_untitled(data / "untitled.gtree")
+    w = files_window(qtbot, data, doc)
+    assert names(w.controller.document) == ["Yesterday"]
+    assert w.scene.editing_node_id is None
+    assert w.holds_lock
+
+
+def test_close_releases_lock(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    lock_file = Path(str(data / "untitled.gtree") + ".lock")
+    assert lock_file.exists()
+    w.close()
+    assert not lock_file.exists()

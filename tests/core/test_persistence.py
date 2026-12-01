@@ -435,3 +435,66 @@ def test_dump_encode_error_type() -> None:
     UndoStack(doc.model).push(RenameCommand(doc.model.root_id, "x\udc80"))
     with pytest.raises(TreeEncodeError):
         dump_document(doc)
+
+
+# ------------------------------------------------------------- M8: recent files
+def test_recent_files_order_dedupe_limit(tmp_path: Path) -> None:
+    from gentree.core.persistence import RecentFiles
+
+    store = tmp_path / "data" / "recent.json"
+    recent = RecentFiles(store, limit=3)
+    a, b, c, d = (tmp_path / f"{n}.gtree" for n in "abcd")
+    for p in (a, b, c):
+        recent.add(p)
+    assert recent.paths() == [c, b, a]
+    recent.add(a)  # re-adding moves to the front, no duplicate
+    assert recent.paths() == [a, c, b]
+    recent.add(d)  # capped at the limit
+    assert recent.paths() == [d, a, c]
+    assert RecentFiles(store, limit=3).paths() == [d, a, c]  # persisted
+    recent.remove(a)
+    assert RecentFiles(store).paths() == [d, c]
+    recent.clear()
+    assert RecentFiles(store).paths() == []
+
+
+def test_recent_files_normalizes_and_prunes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gentree.core.persistence import RecentFiles
+
+    monkeypatch.chdir(tmp_path)
+    recent = RecentFiles(tmp_path / "recent.json")
+    exists = tmp_path / "here.gtree"
+    exists.write_bytes(b"x")
+    recent.add(Path("here.gtree"))  # relative -> absolute
+    recent.add(tmp_path / "gone.gtree")
+    assert recent.paths()[1] == tmp_path / "here.gtree"
+    assert recent.prune() == [tmp_path / "here.gtree"]
+    assert RecentFiles(tmp_path / "recent.json").paths() == [tmp_path / "here.gtree"]
+
+
+def test_recent_files_bad_store_and_memory_only(tmp_path: Path) -> None:
+    from gentree.core.persistence import RecentFiles
+
+    store = tmp_path / "recent.json"
+    for content in (b"not json", b'{"a": 1}', b'[1, null, ""]'):
+        store.write_bytes(content)
+        assert RecentFiles(store).paths() == []
+    memory = RecentFiles(None)
+    memory.add(tmp_path / "x.gtree")
+    assert memory.paths() == [tmp_path / "x.gtree"]
+    blocked = tmp_path / "file-not-dir"
+    blocked.write_bytes(b"")
+    RecentFiles(blocked / "recent.json").add(tmp_path / "y.gtree")  # write error: no raise
+
+
+def test_lock_path_and_remove_file(tmp_path: Path) -> None:
+    from gentree.core.persistence import lock_path_for, remove_file
+
+    p = tmp_path / "fam.gtree"
+    assert lock_path_for(p) == tmp_path / "fam.gtree.lock"
+    assert remove_file(p)  # missing is fine
+    p.write_bytes(b"x")
+    assert remove_file(p) and not p.exists()
+    assert not remove_file(tmp_path)  # a directory cannot be unlinked
