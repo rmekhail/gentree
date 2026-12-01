@@ -47,24 +47,62 @@ def test_package_entry_point_importable() -> None:
     assert callable(main)
 
 
-def test_python_dash_m_gentree_runs_and_exits_cleanly() -> None:
-    """Running the `gentree` package as __main__ opens the window; a timer quits it."""
+def test_python_dash_m_gentree_runs_and_exits_cleanly(tmp_path: Path) -> None:
+    """Running the `gentree` package as __main__ opens the window; a timer quits it.
+
+    Hermetic: GENTREE_DATA_DIR points the untitled autosave location into tmp_path.
+    """
     code = (
         "import sys\n"
         "from PySide6.QtCore import QTimer\n"
         "import runpy\n"
-        "from gentree.app import create_app\n"
+        "from gentree.app import create_app, untitled_path\n"
         "app = create_app(sys.argv)\n"
+        "print('UNTITLED', untitled_path(), flush=True)\n"
         "QTimer.singleShot(200, app.quit)\n"
         "runpy.run_module('gentree', run_name='__main__')\n"
     )
     src = str(Path(__file__).resolve().parents[2] / "src")
     pythonpath = os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH", "")) if p)
-    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": pythonpath}
+    data = tmp_path / "data"
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "PYTHONPATH": pythonpath,
+        "GENTREE_DATA_DIR": str(data),
+    }
     result = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, timeout=30, check=False
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
+    (line,) = [ln for ln in result.stdout.decode().splitlines() if ln.startswith("UNTITLED ")]
+    resolved = Path(line.removeprefix("UNTITLED "))
+    assert resolved == data / "untitled.gtree"
+    assert resolved.is_relative_to(tmp_path)
+    # opening and quitting performs no action, so nothing is written anywhere
+    assert not data.exists() or list(data.iterdir()) == []
+
+
+def test_data_dir_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from PySide6.QtCore import QStandardPaths
+
+    from gentree.app import DATA_DIR_ENV, data_dir, untitled_path
+
+    monkeypatch.setenv(DATA_DIR_ENV, str(tmp_path))
+    assert data_dir() == tmp_path
+    assert untitled_path() == tmp_path / "untitled.gtree"
+    monkeypatch.delenv(DATA_DIR_ENV)
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    assert untitled_path() == Path(base) / "untitled.gtree"
+
+
+def test_test_session_never_uses_real_app_data() -> None:
+    from gentree.app import untitled_path
+
+    real_home = Path.home()
+    path = untitled_path()
+    assert "gentree-test-data-" in str(path)
+    assert not path.is_relative_to(real_home / "Library") and ".local/share" not in str(path)
 
 
 # --------------------------------------------------------------------- M4
@@ -1184,11 +1222,9 @@ def test_read_only_document_is_never_autosaved(qtbot: QtBot, tmp_path: Path) -> 
 def test_untitled_path_and_reopen(qtbot: QtBot, tmp_path: Path) -> None:
     from PySide6.QtCore import QStandardPaths
 
-    from gentree.app import load_untitled, untitled_path
+    from gentree.app import load_untitled
 
     assert QStandardPaths.isTestModeEnabled()
-    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-    assert untitled_path() == Path(base) / "untitled.gtree"
     path = tmp_path / "untitled.gtree"
     assert load_untitled(path) is None
     path.write_bytes(b"garbage")

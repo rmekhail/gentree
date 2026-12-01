@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,6 +19,8 @@ from gentree.ui.main_window import MainWindow
 
 APP_NAME = "Gentree"
 UNTITLED_STEM = "untitled"
+DATA_DIR_ENV = "GENTREE_DATA_DIR"
+"""Overrides the app-data directory (tests / portable runs; not a user setting)."""
 
 log = logging.getLogger(__name__)
 
@@ -33,10 +36,17 @@ def create_app(argv: Sequence[str] | None = None) -> QApplication:
     return app
 
 
+def data_dir() -> Path:
+    """The app-data directory: ``$GENTREE_DATA_DIR`` if set, else ``AppDataLocation``."""
+    override = os.environ.get(DATA_DIR_ENV)
+    if override:
+        return Path(override)
+    return Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+
+
 def untitled_path() -> Path:
-    """Where untitled documents are autosaved: ``<AppDataLocation>/untitled.gtree``."""
-    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-    return Path(base) / f"{UNTITLED_STEM}{FILE_EXTENSION}"
+    """Where untitled documents are autosaved: ``<data dir>/untitled.gtree``."""
+    return data_dir() / f"{UNTITLED_STEM}{FILE_EXTENSION}"
 
 
 def load_untitled(path: Path) -> TreeDocument | None:

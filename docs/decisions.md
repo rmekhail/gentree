@@ -326,3 +326,11 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   test that writes passes a `tmp_path` path explicitly. The kill test runs a writer
   subprocess against a `tmp_path` file, SIGKILLs it at random moments six times, and
   checks that the file and `.bak` always load and pass the invariants.
+- **`GENTREE_DATA_DIR` (M7 fix):** if this environment variable is set, `app.data_dir()`
+  and therefore `untitled_path()` use it instead of `QStandardPaths.AppDataLocation`. It is
+  a hook for tests and portable runs, not a user-facing setting. `tests/conftest.py`
+  (`pytest_configure`) points it at a fresh temporary directory, so in-process `main()` and
+  every subprocess that inherits the environment stay away from real user data. The
+  `python -m gentree` subprocess test also sets it to its own `tmp_path` and asserts that
+  the resolved path is inside it and that nothing was written. HOME/XDG redirection is not
+  used because it does not affect macOS `AppDataLocation`.

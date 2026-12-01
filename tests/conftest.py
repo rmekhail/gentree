@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -25,9 +26,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Keep QStandardPaths (the untitled autosave location) away from real user data."""
+    """Keep the app-data location (untitled autosave) away from real user data.
+
+    ``GENTREE_DATA_DIR`` points at a throwaway directory for this process and every
+    subprocess that inherits the environment; QStandardPaths test mode is a second
+    safety net for in-process code that asks Qt directly.
+    """
     from PySide6.QtCore import QStandardPaths
 
+    os.environ["GENTREE_DATA_DIR"] = tempfile.mkdtemp(prefix="gentree-test-data-")
     QStandardPaths.setTestModeEnabled(True)
 
 
