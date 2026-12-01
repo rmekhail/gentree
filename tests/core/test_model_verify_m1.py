@@ -277,8 +277,10 @@ def test_random_trees_via_from_nodes(parents: list[int], rnd: random.Random) -> 
         desc = list(m.iter_preorder(victim))
         target = desc[-1]
         if target != victim:
-            bad = {k: Node(id=v.id, name=v.name, parent_id=v.parent_id, children=list(v.children))
-                   for k, v in nodes.items()}
+            bad = {
+                k: Node(id=v.id, name=v.name, parent_id=v.parent_id, children=list(v.children))
+                for k, v in nodes.items()
+            }
             old_par = bad[victim].parent_id
             assert old_par is not None
             bad[old_par].children.remove(victim)

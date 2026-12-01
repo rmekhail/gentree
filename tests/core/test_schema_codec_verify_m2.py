@@ -164,8 +164,7 @@ def test_decomposed_and_precomposed_siblings_stay_distinct() -> None:
 def test_unicode_title_roundtrip() -> None:
     doc, _ = doc_from_names([])
     doc.title = (
-        "\u0634\u062c\u0631\u0629 \u05e2\u05e5 \u5bb6\u8c31 e\u0301\n"
-        "\U0001f468\u200d\U0001f469"
+        "\u0634\u062c\u0631\u0629 \u05e2\u05e5 \u5bb6\u8c31 e\u0301\n\U0001f468\u200d\U0001f469"
     )
     assert rt(doc).title == doc.title
 
