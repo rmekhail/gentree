@@ -13,3 +13,34 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   linter rule, so it covers every module under `gentree/core/`.
 - **Placeholder modules:** modules for later milestones exist as docstring-only stubs so the
   package layout matches CLAUDE.md from the start.
+
+## M1: Core model
+- **Change notification:** `TreeModel.changed` is a small Qt-free `Event[TreeChange]`
+  (`connect`/`disconnect`/`emit`). Each model primitive emits exactly one `TreeChange`
+  (`ADDED`/`REMOVED`/`RENAMED`, with node id, parent id and child index), so every command
+  produces exactly one notification and thus one pass through the pipeline.
+- **Mutation primitives:** `TreeModel.insert_node`, `remove_leaf`, `set_name` are public so
+  `commands.py` can call them, but are documented as for `Command` implementations only. All
+  other code must go through `UndoStack.push(command)`. Primitives validate fully before
+  mutating, so a failed command leaves the model untouched and emits nothing.
+- **Commands:** `AddChildCommand(parent_id, name="", index=None, node_id=None)` and
+  `RenameCommand(node_id, new_name)`. The new child's uuid4 is fixed at construction so redo
+  recreates the same id. Undo of Add Child removes the leaf (fails if it somehow has children).
+- **No delete command:** removing people is not in the spec, so there is no user-facing delete;
+  `remove_leaf` exists only to undo Add Child.
+- **No-op rename:** renaming to an identical string (exact code-point comparison, no
+  normalization, so `é` != `é`) is not recorded and emits no change, so it causes no
+  relayout or save. `UndoStack.push` returns `False` in that case.
+- **Undo stack:** linear, capped at 200 (oldest dropped); push clears redo; a failed push keeps
+  redo history; a failed undo/redo leaves the command where it was.
+- **Ids:** generated ids are uuid4 strings. The model only requires ids to be non-empty, unique
+  strings; strict uuid4 format checking of loaded files is left to schema validation (M2).
+- **Names:** any `str` is accepted and stored verbatim (empty, whitespace, `\r\n`, newlines,
+  RTL, combining marks, ZWJ emoji). Non-`str` names raise `TypeError`. Encodability concerns
+  (e.g. lone surrogates) are the codec's job (M2).
+- **Observer errors:** exceptions raised by observers propagate to the caller (fail loud);
+  later pipeline stages are expected not to raise.
+- **Runtime geometry:** `Node.x/y/w/h` exist as runtime-only caches, excluded from equality and
+  repr, never authoritative; the layout API (M3) returns positions as a dict.
+- **`TreeModel.from_nodes`:** validated constructor (copies input, raises `TreeInvariantError`
+  without partial construction). Provided as the hook the schema/codec layer will build on.
