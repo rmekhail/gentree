@@ -67,21 +67,48 @@ def _fail_on_pipeline_errors(request: pytest.FixtureRequest) -> Iterator[None]:
         )
 
 
-@pytest.fixture(autouse=True)
-def _usable_qt_event_loop() -> None:
-    """Undo a stale application quit left behind by an earlier test (see module doc)."""
+def _qt_event_loop_is_stale() -> bool:
+    """True if a stale application quit makes ``QEventLoop.exec`` return at once."""
     if "PySide6.QtWidgets" not in sys.modules:
-        return
+        return False
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
-    app = QApplication.instance()
-    if app is None:
-        return
+    if QApplication.instance() is None:
+        return False
     probe = QEventLoop()
     QTimer.singleShot(0, lambda: probe.exit(0))
-    if probe.exec() == 0:
-        return
+    return probe.exec() != 0
+
+
+def _repair_qt_event_loop() -> None:
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    assert app is not None
     # QCoreApplication.exec() clears the stale quit flag on entry and on exit.
     QTimer.singleShot(0, app.quit)
     app.exec()
+
+
+@pytest.fixture(autouse=True)
+def _usable_qt_event_loop(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Keep the Qt event loop usable and blame the test that broke it (see module doc).
+
+    Before the test: repair a stale quit (defensive; should never trigger).
+    After the test (and after pytest-qt's own teardown): if this test left the
+    application quitting, repair it so later tests are unaffected and fail this
+    test, so the cause is fixed instead of silently masked.
+    """
+    if _qt_event_loop_is_stale():
+        _repair_qt_event_loop()
+    yield
+    if _qt_event_loop_is_stale():
+        _repair_qt_event_loop()
+        pytest.fail(
+            f"{request.node.nodeid} left the Qt application in a stale 'quitting' state "
+            "(a late QEvent.Quit was delivered outside exec()); later event loops would "
+            "return immediately",
+            pytrace=False,
+        )

@@ -10,7 +10,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QMainWindow
 from pytestqt.qtbot import QtBot
 
@@ -76,15 +76,32 @@ def test_main_opens_a_visible_main_window_and_returns_exit_code(qtbot: QtBot) ->
 
     def inspect_and_quit() -> None:
         for w in QApplication.topLevelWidgets():
-            if isinstance(w, QMainWindow):
+            if isinstance(w, QMainWindow) and w.isVisible():
                 seen.append((w.windowTitle(), w.isVisible()))
                 w.close()
         QApplication.quit()
 
     QTimer.singleShot(150, inspect_and_quit)
     rc = main([])
+    _drain_late_quit_events()
     assert rc == 0
     assert ("Gentree", True) in seen
+
+
+def _drain_late_quit_events() -> None:
+    """Deliver events posted while main()'s loop was quitting, inside a local loop.
+
+    Closing the last window (directly, or via the Quit event's close-all) posts
+    a second ``QEvent.Quit`` that is still queued when ``exec()`` returns. If it
+    were delivered later outside any loop (e.g. by a ``processEvents`` in test
+    teardown), the application would be left "quitting" and every later
+    ``QEventLoop.exec`` (``qtbot.wait``, timers, animations) would return at
+    once. Delivering it here only ends this throwaway loop.
+    """
+    for _ in range(3):
+        loop = QEventLoop()
+        QTimer.singleShot(0, loop.quit)
+        loop.exec()
 
 
 def test_python_dash_m_gentree_stays_running_without_errors() -> None:

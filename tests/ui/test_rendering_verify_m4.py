@@ -217,12 +217,14 @@ def test_combining_vs_precomposed_distinct(qapp: QApplication) -> None:
     assert b.text_item.toPlainText() == "\u00e9"
 
 
-def test_text_not_editable_or_interactive_in_m4(qapp: QApplication) -> None:
+def test_text_not_editable_or_interactive_by_default(qapp: QApplication) -> None:
+    # M5 made boxes hoverable (lazy overlay); a fresh, unhovered box still carries
+    # only its read-only label, so static rendering is unchanged.
     item = NodeItem("id", "x")
     assert item.text_item.textInteractionFlags() == Qt.TextInteractionFlag.NoTextInteraction
-    assert not item.acceptHoverEvents()
     assert item.childItems() == [item.text_item]
     assert isinstance(item.text_item, QGraphicsTextItem)
+    assert not (item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
 
 
 def test_root_accent_border_and_corner_radius(controller: Controller) -> None:
@@ -470,25 +472,47 @@ def test_loaded_view_zoom_clamped(qtbot: QtBot, zoom: float, expected: float) ->
     assert w.view.zoom() == pytest.approx(expected)
 
 
-# --------------------------------------------------------- scope (no M5+)
-def test_no_m5_plus_features(window: MainWindow) -> None:
+# --------------------------------------------------------- scope (no M6+)
+def test_no_m6_plus_features(window: MainWindow) -> None:
+    """M5 added hover/Tab/Add Child; editing semantics, autosave, undo UI and file
+    management (M6+) must still be absent."""
     model = window.controller.document.model
+    root = model.root_id
     v = window.view
     v.setFocus()
-    for key in (Qt.Key.Key_Tab, Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Escape):
+    window.scene.select_node(root)
+    for key in (Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Enter):
         QApplication.sendEvent(
             v, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier)
         )
+    # F2/Enter to start editing are M6.
+    assert window.scene.editing_node_id is None
     assert len(model) == 1
+    assert not window.controller.undo_stack.can_undo()
     for it in window.scene.items():
-        assert not it.acceptHoverEvents() or isinstance(it, QGraphicsTextItem)
         assert not (it.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
-    banned = {"QTimer", "QPropertyAnimation", "QVariantAnimation", "QThread", "QUndoStack"}
-    for path in (SRC / "ui").glob("*.py"):
+    banned = {
+        "QThread",
+        "QThreadPool",
+        "QUndoStack",
+        "QFileDialog",
+        "QMessageBox",
+        "QSettings",
+        "QLockFile",
+        "QStandardPaths",
+        "QSaveFile",
+    }
+    for path in [*(SRC / "ui").glob("*.py"), SRC / "controller.py", SRC / "app.py"]:
         text = path.read_text(encoding="utf-8")
         for word in banned:
             assert word not in text, f"{word} in {path.name}"
-    assert "M7" in (SRC / "controller.py").read_text(encoding="utf-8")  # save hook is a stub
+    # Autosave (M7) is still a stub hook; persistence.py is still a placeholder.
+    assert "M7" in (SRC / "controller.py").read_text(encoding="utf-8")
+    persistence = ast.parse((SRC / "core" / "persistence.py").read_text(encoding="utf-8"))
+    assert all(isinstance(n, ast.Expr) for n in persistence.body)
+    # No File menu / undo actions yet (M8/M9).
+    menus = [a.text().replace("&", "") for a in window.menuBar().actions()]
+    assert "File" not in menus and "Edit" not in menus
 
 
 def test_fonts_and_colors_only_in_theme() -> None:
