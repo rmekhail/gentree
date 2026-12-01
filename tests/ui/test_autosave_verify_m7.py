@@ -254,3 +254,46 @@ def test_no_qt_object_touched_from_worker(qtbot: QtBot, tmp_path: Path) -> None:
     qtbot.waitUntil(lambda: len(threads) >= 2, timeout=3000)
     assert set(threads) == {threading.main_thread().ident}
     w.finish()
+
+
+# ------------------------------------------------- data-dir override (M7 fix)
+_PROBE = (
+    "import os\n"
+    "from PySide6.QtCore import QStandardPaths\n"
+    "from PySide6.QtWidgets import QApplication\n"
+    "app = QApplication([]); app.setApplicationName('Gentree')\n"
+    "from gentree.app import untitled_path\n"
+    "base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)\n"
+    "print(base); print(untitled_path())\n"
+)
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_unset_or_empty_override_keeps_normal_location(value: str | None) -> None:
+    """Without GENTREE_DATA_DIR the app uses Qt's AppDataLocation (path only; the
+    probe never opens the file)."""
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items() if k != "GENTREE_DATA_DIR"}
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    if value is not None:
+        env["GENTREE_DATA_DIR"] = value
+    out = subprocess.run(
+        [sys.executable, "-c", _PROBE], env=env, capture_output=True, timeout=60, check=True
+    )
+    base, untitled = out.stdout.decode().splitlines()[-2:]
+    assert Path(untitled) == Path(base) / "untitled.gtree"
+    assert "gentree-test-data-" not in untitled
+
+
+def test_session_data_dir_is_temporary_and_main_uses_it() -> None:
+    import tempfile
+
+    from gentree import app
+
+    data = Path(os.environ["GENTREE_DATA_DIR"])
+    assert data.is_relative_to(Path(tempfile.gettempdir()).resolve()) or data.is_relative_to(
+        Path(tempfile.gettempdir())
+    )
+    assert app.untitled_path().parent == data
+    assert not app.untitled_path().is_relative_to(Path.home() / "Library" / "Application Support")

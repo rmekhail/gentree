@@ -15,6 +15,7 @@ left the application "quitting" (a late ``QCoreApplication.exit`` after
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -23,6 +24,9 @@ from pathlib import Path
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+_DATA_DIR_KEY = pytest.StashKey[str]()
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -34,8 +38,17 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     from PySide6.QtCore import QStandardPaths
 
-    os.environ["GENTREE_DATA_DIR"] = tempfile.mkdtemp(prefix="gentree-test-data-")
+    data_dir = tempfile.mkdtemp(prefix="gentree-test-data-")
+    os.environ["GENTREE_DATA_DIR"] = data_dir
+    config.stash[_DATA_DIR_KEY] = data_dir
     QStandardPaths.setTestModeEnabled(True)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Remove this session's throwaway app-data directory."""
+    data_dir = config.stash.get(_DATA_DIR_KEY, None)
+    if data_dir is not None:
+        shutil.rmtree(data_dir, ignore_errors=True)
 
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
