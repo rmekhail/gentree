@@ -1,7 +1,9 @@
 """``QGraphicsView`` with zoom (Ctrl+wheel, 0.2x to 3x), pan (middle mouse or
 Space+left drag) and Fit (Ctrl+0, wired by the main window).
 
-The view only changes the viewport; it never touches the model.
+Keyboard: Tab emits :attr:`TreeView.add_child_key` (the main window adds a
+child to the selected node); Esc clears the selection when no box is being
+edited. The view only changes the viewport; it never touches the model.
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ from __future__ import annotations
 import math
 from typing import Final
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QFocusEvent,
     QKeyEvent,
@@ -31,6 +33,7 @@ MAX_ZOOM: Final = 3.0
 WHEEL_ZOOM_STEP: Final = 1.15  # per 120 angle-delta units (one wheel notch)
 FIT_MARGIN: Final = 24.0  # scene units around the content when fitting
 MAX_FIT_ZOOM: Final = 1.0  # Fit never magnifies small trees beyond 100 %
+ENSURE_VISIBLE_MARGIN: Final = 24  # viewport pixels kept around a node scrolled into view
 
 
 def clamp_zoom(zoom: float) -> float:
@@ -42,6 +45,9 @@ def clamp_zoom(zoom: float) -> float:
 
 class TreeView(QGraphicsView):
     """Viewport onto a :class:`TreeScene`."""
+
+    add_child_key = Signal()
+    """Tab was pressed (add a child to the selected node)."""
 
     def __init__(self, scene: TreeScene, parent: QWidget | None = None) -> None:
         super().__init__(scene, parent)
@@ -123,11 +129,43 @@ class TreeView(QGraphicsView):
         center = self.mapToScene(self.viewport().rect().center())
         return ViewState(zoom=self.zoom(), center_x=center.x(), center_y=center.y())
 
+    # ---------------------------------------------------------- auto-scroll
+    def ensure_node_visible(self, node_id: str) -> None:
+        """Scroll (without zooming) so the node's box is inside the viewport."""
+        item = self._tree_scene.node_item(node_id)
+        if item is None:
+            return
+        rect = item.box_rect().translated(item.pos())  # final position, not the animation
+        self.ensureVisible(rect, ENSURE_VISIBLE_MARGIN, ENSURE_VISIBLE_MARGIN)
+
+    # ------------------------------------------------------------ keyboard
+    def event(self, event: QEvent) -> bool:
+        # Tab would normally move widget focus (or reach an editing text item);
+        # here it is the Add Child shortcut.
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
+            and event.key() == Qt.Key.Key_Tab
+            and not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+        ):
+            event.accept()
+            self.add_child_key.emit()
+            return True
+        return super().event(event)
+
     # ------------------------------------------------------------------ pan
     def is_panning(self) -> bool:
         return self._pan_anchor is not None
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
+        if (
+            event.key() == Qt.Key.Key_Escape
+            and self._tree_scene.editing_node_id is None
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+        ):
+            self._tree_scene.clearSelection()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space_down = True
             if self._pan_anchor is None:

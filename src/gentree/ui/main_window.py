@@ -38,9 +38,39 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.fit_action)
         self.addAction(self.fit_action)
 
+        self.scene.add_child_requested.connect(self.add_child)
+        self.scene.edit_requested.connect(self.edit_node)
+        self.view.add_child_key.connect(self.add_child_to_selection)
+
         # The view's resize anchor is the viewport centre, so the initial centre
         # survives the window being laid out and shown.
         self._apply_initial_view()
+
+    # --------------------------------------------------------------- actions
+    def add_child(self, parent_id: str) -> str | None:
+        """Add an empty child under ``parent_id``, select it, scroll to it, edit it."""
+        new_id = self.controller.add_child(parent_id)
+        if new_id is None:
+            return None
+        self.scene.select_node(new_id)
+        self.view.ensure_node_visible(new_id)
+        self.edit_node(new_id)
+        return new_id
+
+    def add_child_to_selection(self) -> str | None:
+        """Tab: add a child to the single selected node (nothing if none is selected)."""
+        selected = self.scene.selected_node_id()
+        if selected is None:
+            return None
+        return self.add_child(selected)
+
+    def edit_node(self, node_id: str) -> None:
+        """Select ``node_id`` and put it into edit mode (M5 hook; commit/cancel is M6)."""
+        if self.controller.document.read_only:
+            return
+        self.scene.select_node(node_id)
+        self.view.setFocus()
+        self.scene.begin_edit(node_id)
 
     def _apply_initial_view(self) -> None:
         if self._restore_view:

@@ -55,3 +55,6 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra --strict-markers"
 qt_api = "pyside6"
+markers = [
+    "pipeline_errors_expected: the test injects pipeline stage errors on purpose (opts out of the autouse check that fails on 'pipeline stage failed' logs)",
+]

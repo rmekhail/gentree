@@ -176,3 +176,59 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   M7/M8 (saving).
 - **Naming:** the `NodeItem` label setter is `set_label`, not `set_name`, so the AST guard
   against model mutation primitives outside commands stays meaningful.
+
+## M5: Hover + add child
+- **Overlay:** each `NodeItem` accepts hover events and lazily creates a `HoverOverlay` child
+  item on first hover (so unhovered nodes carry no extra items, which matters for M10's 2,000
+  nodes). The overlay holds two `OverlayButton`s: **+ Child**, centred `BUTTON_GAP` (4 px)
+  below the box's bottom edge, and **Edit**, centred on the box's top-right corner. Leaving
+  the box starts a 150 ms single-shot hide timer; entering the box or one of its buttons
+  (Qt also sends hover-enter to the button's ancestors) stops it. While the overlay is shown
+  the node's z goes from 1 to 2 so the buttons draw above neighbouring boxes.
+- **Counter-scaling:** buttons use `ItemIgnoresTransformations`, so their size is in device
+  pixels at every zoom (0.2x to 3x) while their anchor points follow the box. Button sizes,
+  gap, fonts and colours are in `theme.py`.
+- **Requests, not mutations:** buttons call the node's `NodeHost` (the scene), which emits
+  `TreeScene.add_child_requested(id)` / `edit_requested(id)`. `MainWindow` handles them; only
+  `Controller.add_child` / `Controller.push` change the model.
+- **Add Child flow (`MainWindow.add_child`):** `Controller.add_child(parent_id)` pushes an
+  `AddChildCommand(parent_id)` (empty name, appended last) inside
+  `TreeScene.animate_moves()`, so it runs the normal pipeline exactly once. Then the new node
+  is selected, scrolled into view and put into edit mode. Read-only documents refuse it
+  (`add_child` returns None, nothing else happens).
+- **Animation is cosmetic:** `sync` always sets `pos()` to the layout's final position. Only
+  syncs inside `animate_moves()` (that is, UI Add Child) animate, and only when
+  `TreeScene.animations_enabled` is True (the M9 toggle will set it). A node that moved gets
+  a translation transform from its old drawn place that decays to zero over 150 ms
+  (`QVariantAnimation`, OutCubic). Edges are redrawn from the drawn boxes, but
+  `EdgeItem.points` always reports the final route. New nodes appear at their final place.
+  A sync during a running animation starts from the currently drawn positions. Programmatic
+  pushes, undo/redo and renames do not animate. `content_rect()` is the union of node boxes
+  at their final positions, not `itemsBoundingRect()`, so the transient offsets and the
+  hover buttons never change the scene extent.
+- **Auto-scroll:** `TreeView.ensure_node_visible(id)` uses `ensureVisible` on the box's final
+  rectangle with a 24 px margin. It scrolls but never zooms.
+- **Selection:** nodes are `ItemIsSelectable` (not movable). A click selects one node and
+  clicking empty space clears the selection (Qt defaults). Esc clears the selection when no
+  node is being edited. A selected node draws a `theme.selection_border()` pen instead of
+  its normal or root border. After Add Child the new node is the only selected node.
+- **Tab:** `TreeView.event` turns an unmodified Tab into `add_child_key`, before Qt's focus
+  chain or an editing text item sees it. `MainWindow.add_child_to_selection` adds a child to
+  the selected node only if exactly one node is selected; otherwise it does nothing. Tab
+  works while a node is being edited: the new child is added under the selected (edited)
+  node, so repeated Tab builds a chain.
+- **Edit-mode boundary (M5 vs M6):** M5 provides only the hook. `TreeScene.begin_edit(id)`
+  (single editing node) and `NodeItem.begin_edit()` make the label a focused
+  `TextEditorInteraction` editor with all text selected. `end_edit()` returns to
+  `NoTextInteraction` and restores the displayed text from the model; nothing is committed.
+  Starting another edit (for example by adding another child) ends the previous one this
+  way. Enter/focus-loss commit, Shift+Enter newline, Esc cancel, F2/Enter to start editing,
+  and putting a new document's root into edit mode are all M6. The **Edit** button already
+  calls the same hook (`MainWindow.edit_node`: select and begin edit, no mutation).
+- **Test infrastructure:** `tests/conftest.py` has an autouse fixture that fails any test
+  whose controller logs `pipeline stage failed`. Tests that inject stage errors on purpose
+  are marked `@pytest.mark.pipeline_errors_expected` (registered in `pyproject.toml`).
+  A second autouse fixture repairs the Qt event loop when an earlier test left a stale
+  application quit behind. Calling the real `app.main()` inside a test, then closing its
+  window and calling `quit()`, makes every later `QEventLoop.exec` (`qtbot.wait`) return at
+  once, which silently stops timers and animations in all later tests.

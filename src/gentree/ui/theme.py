@@ -16,6 +16,17 @@ NODE_BORDER_WIDTH: Final = 1.0
 ROOT_BORDER_WIDTH: Final = 2.5
 NODE_FONT_POINT_SIZE: Final = 11.0
 
+# --- selection
+SELECTION_BORDER_WIDTH: Final = 2.5
+
+# --- hover overlay buttons (device pixels: they counter-scale with zoom)
+BUTTON_HEIGHT: Final = 22.0
+BUTTON_H_PADDING: Final = 8.0
+BUTTON_CORNER_RADIUS: Final = 6.0
+BUTTON_BORDER_WIDTH: Final = 1.0
+BUTTON_GAP: Final = 4.0  # between the box's bottom edge and the + Child button
+BUTTON_FONT_POINT_SIZE: Final = 9.0
+
 # --- edges
 EDGE_WIDTH: Final = 1.5
 
@@ -26,6 +37,11 @@ NODE_BORDER_HEX: Final = "#9aa3ad"
 ROOT_BORDER_HEX: Final = "#2f6fdf"
 NODE_TEXT_HEX: Final = "#1d2329"
 EDGE_HEX: Final = "#8a939c"
+SELECTION_BORDER_HEX: Final = "#f08a24"
+BUTTON_FILL_HEX: Final = "#2f6fdf"
+BUTTON_HOVER_FILL_HEX: Final = "#1f56b8"
+BUTTON_BORDER_HEX: Final = "#1d4a9c"
+BUTTON_TEXT_HEX: Final = "#ffffff"
 
 
 def node_font() -> QFont:
@@ -57,3 +73,26 @@ def node_text() -> QColor:
 
 def edge_color() -> QColor:
     return QColor(EDGE_HEX)
+
+
+def selection_border() -> QColor:
+    return QColor(SELECTION_BORDER_HEX)
+
+
+def button_font() -> QFont:
+    """Font for the hover overlay buttons (+ Child, Edit)."""
+    font = QFont()
+    font.setPointSizeF(BUTTON_FONT_POINT_SIZE)
+    return font
+
+
+def button_fill(hovered: bool = False) -> QColor:
+    return QColor(BUTTON_HOVER_FILL_HEX if hovered else BUTTON_FILL_HEX)
+
+
+def button_border() -> QColor:
+    return QColor(BUTTON_BORDER_HEX)
+
+
+def button_text() -> QColor:
+    return QColor(BUTTON_TEXT_HEX)

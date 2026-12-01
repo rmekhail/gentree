@@ -28,17 +28,39 @@ class EdgeItem(QGraphicsPathItem):
         pen = QPen(theme.edge_color(), theme.EDGE_WIDTH)
         self.setPen(pen)
         self._points: list[QPointF] = []
+        self._route: tuple[QPointF, QPointF, float] | None = None
+        self._drawn: list[QPointF] = []
 
     @property
     def points(self) -> list[QPointF]:
         return list(self._points)
 
+    @property
+    def drawn_points(self) -> list[QPointF]:
+        """The points currently drawn (differ from :attr:`points` only while animating)."""
+        return list(self._drawn)
+
     def set_route(self, start: QPointF, end: QPointF, bus_y: float) -> None:
         """Route from ``start`` (parent bottom-centre) to ``end`` (child top-centre)."""
+        self._route = (QPointF(start), QPointF(end), bus_y)
         points = elbow_points(start, end, bus_y)
-        if points == self._points:
+        if points == self._points and points == self._drawn:
             return
         self._points = points
+        self._draw(points)
+
+    def set_visual_offset(self, parent_offset: QPointF, child_offset: QPointF) -> None:
+        """Draw the route as if the parent/child boxes were shifted (move animation only)."""
+        if self._route is None:
+            return
+        start, end, bus_y = self._route
+        s, e = start + parent_offset, end + child_offset
+        self._draw(elbow_points(s, e, max(bus_y + child_offset.y(), s.y())))
+
+    def _draw(self, points: list[QPointF]) -> None:
+        if points == self._drawn:
+            return
+        self._drawn = points
         path = QPainterPath(points[0])
         for p in points[1:]:
             path.lineTo(p)

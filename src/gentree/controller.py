@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 
 from gentree.core import layout
-from gentree.core.commands import Command, UndoStack
+from gentree.core.commands import AddChildCommand, Command, UndoStack
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Position
 from gentree.core.model import TreeChange
 from gentree.core.schema import TreeDocument
@@ -74,6 +74,18 @@ class Controller:
         if self._document.read_only:
             return False
         return self._undo.push(command)
+
+    def add_child(self, parent_id: str) -> str | None:
+        """User action *Add Child*: append an empty child to ``parent_id``.
+
+        Runs through :meth:`push` like any other action; existing boxes animate
+        to their new places (cosmetic only). Returns the new node's id, or None
+        if the action was refused (read-only document).
+        """
+        command = AddChildCommand(parent_id)
+        with self._scene.animate_moves():
+            ok = self.push(command)
+        return command.node_id if ok else None
 
     def set_document(self, document: TreeDocument) -> None:
         """Replace the current document (fresh undo history) and redraw it."""

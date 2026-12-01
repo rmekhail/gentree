@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
@@ -18,7 +19,7 @@ from gentree.core.commands import AddChildCommand, RenameCommand
 from gentree.core.layout import clamp_size, compute
 from gentree.core.schema import TreeDocument, ViewState
 from gentree.ui.main_window import MainWindow
-from gentree.ui.node_item import NodeItem
+from gentree.ui.node_item import NodeItem, OverlayButton
 from gentree.ui.tree_scene import TreeScene
 
 
@@ -162,6 +163,7 @@ def test_runtime_geometry_filled(controller: Controller) -> None:
     assert (node.w, node.h) == item.box_size()
 
 
+@pytest.mark.pipeline_errors_expected
 def test_pipeline_stage_error_is_isolated(
     controller: Controller, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -194,6 +196,7 @@ def test_pipeline_stage_error_is_isolated(
     assert_scene_matches_model(controller)
 
 
+@pytest.mark.pipeline_errors_expected
 def test_layout_error_is_isolated(controller: Controller, monkeypatch: pytest.MonkeyPatch) -> None:
     from gentree.core import layout
 
@@ -270,3 +273,241 @@ def test_main_window_restores_loaded_view_clamped(qtbot: QtBot) -> None:
     assert window.view.zoom() == pytest.approx(3.0)
     centre = window.view.mapToScene(window.view.viewport().rect().center())
     assert centre.x() == pytest.approx(0.0, abs=2) and centre.y() == pytest.approx(0.0, abs=2)
+
+
+# --------------------------------------------------------------------- M5
+
+
+@pytest.fixture
+def window(qtbot: QtBot) -> MainWindow:
+    w = MainWindow()
+    qtbot.addWidget(w)
+    w.resize(900, 600)
+    w.show()
+    qtbot.waitExposed(w)
+    w.activateWindow()
+    return w
+
+
+def button_vp_rect(window: MainWindow, button: OverlayButton) -> QRectF:
+    view = window.view
+    return button.deviceTransform(view.viewportTransform()).mapRect(button.button_rect())
+
+
+def click_add_child(window: MainWindow, qtbot: QtBot, node_id: str) -> str:
+    """Hover ``node_id`` with the mouse and click its + Child button; return the new id."""
+    view = window.view
+    item = window.scene.node_item(node_id)
+    assert item is not None
+    view.ensure_node_visible(node_id)
+    centre = view.mapFromScene(item.box_rect().translated(item.pos()).center())
+    qtbot.mouseMove(view.viewport(), QPoint(1, 1))
+    qtbot.mouseMove(view.viewport(), centre)
+    assert item.overlay_visible()
+    overlay = item.overlay
+    assert overlay is not None
+    before = set(window.controller.document.model.children_of(node_id))
+    qtbot.mouseClick(
+        view.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=button_vp_rect(window, overlay.add_button).center().toPoint(),
+    )
+    (new_id,) = set(window.controller.document.model.children_of(node_id)) - before
+    return new_id
+
+
+def visible_scene_rect(window: MainWindow) -> QRectF:
+    return window.view.mapToScene(window.view.viewport().rect()).boundingRect()
+
+
+def test_click_add_child_adds_relayouts_and_edits(window: MainWindow, qtbot: QtBot) -> None:
+    model = window.controller.document.model
+    runs = window.controller.pipeline_runs
+    new_id = click_add_child(window, qtbot, model.root_id)
+    assert window.controller.pipeline_runs == runs + 1  # one pass through the pipeline
+    assert model.parent_of(new_id) == model.root_id
+    assert model.node(new_id).name == ""
+    assert window.controller.undo_stack.undo_count == 1
+    assert_scene_matches_model(window.controller)
+    new_item = window.scene.node_item(new_id)
+    assert new_item is not None
+    # the new node is selected and in edit mode
+    assert window.scene.selected_node_id() == new_id
+    assert window.scene.editing_node_id == new_id
+    assert new_item.is_editing
+    flags = new_item.text_item.textInteractionFlags()
+    assert flags == Qt.TextInteractionFlag.TextEditorInteraction
+    assert window.scene.focusItem() is new_item.text_item
+    model.check_invariants()
+
+
+def test_add_child_animates_existing_nodes_to_final_positions(
+    window: MainWindow, qtbot: QtBot
+) -> None:
+    c = window.controller
+    model = c.document.model
+    root = model.root_id
+    a, b = AddChildCommand(root, "a"), AddChildCommand(root, "b")
+    c.push(a)
+    c.push(b)
+    a1 = AddChildCommand(a.node_id, "a1")
+    c.push(a1)
+    assert not window.scene.is_animating()  # programmatic pushes do not animate
+    item_b = window.scene.node_item(b.node_id)
+    assert item_b is not None
+    old_b = QPointF(item_b.pos())
+    click_add_child(window, qtbot, a.node_id)
+    # positions are final right away; only the drawing is animated
+    assert window.scene.is_animating()
+    assert item_b.pos() != old_b
+    node_b = model.node(b.node_id)
+    assert (item_b.pos().x(), item_b.pos().y()) == (node_b.x, node_b.y)
+    assert item_b.visual_offset() != (0.0, 0.0)
+    assert_scene_matches_model(c)
+    qtbot.waitUntil(lambda: not window.scene.is_animating(), timeout=2000)
+    for nid, item in window.scene.node_items().items():
+        node = model.node(nid)
+        assert item.transform().isIdentity()
+        assert item.sceneBoundingRect().topLeft() - item.boundingRect().topLeft() == QPointF(
+            node.x, node.y
+        )
+    for edge in window.scene.edge_items().values():
+        assert edge.drawn_points == edge.points
+    assert_scene_matches_model(c)
+
+
+def test_animation_can_be_disabled(window: MainWindow, qtbot: QtBot) -> None:
+    window.scene.animations_enabled = False
+    root = window.controller.document.model.root_id
+    a = AddChildCommand(root, "a")
+    window.controller.push(a)
+    window.controller.push(AddChildCommand(root, "b"))
+    window.controller.push(AddChildCommand(a.node_id, "a1"))
+    click_add_child(window, qtbot, a.node_id)
+    assert not window.scene.is_animating()
+
+
+def test_add_child_auto_scrolls_to_new_node(window: MainWindow, qtbot: QtBot) -> None:
+    c = window.controller
+    root = c.document.model.root_id
+    leaves = []
+    for i in range(12):
+        cmd = AddChildCommand(root, f"person {i}")
+        c.push(cmd)
+        leaves.append(cmd.node_id)
+    view = window.view
+    view.set_zoom(2.0)
+    first = window.scene.node_item(leaves[0])
+    assert first is not None
+    view.centerOn(first.box_rect().translated(first.pos()).center())
+    last = leaves[-1]
+    # precondition: the place where the new child will appear is off screen
+    last_item = window.scene.node_item(last)
+    assert last_item is not None
+    assert not visible_scene_rect(window).intersects(
+        last_item.box_rect().translated(last_item.pos())
+    )
+    new_id = window.add_child(last)
+    assert new_id is not None
+    new_item = window.scene.node_item(new_id)
+    assert new_item is not None
+    assert visible_scene_rect(window).contains(new_item.box_rect().translated(new_item.pos()))
+    assert view.zoom() == pytest.approx(2.0)  # scrolls, never zooms
+
+
+def test_tab_adds_child_to_selected_node(window: MainWindow, qtbot: QtBot) -> None:
+    model = window.controller.document.model
+    view = window.view
+    root_item = window.scene.node_item(model.root_id)
+    assert root_item is not None
+    # click the root to select it, then Tab
+    qtbot.mouseClick(
+        view.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=view.mapFromScene(root_item.box_rect().translated(root_item.pos()).center()),
+    )
+    assert window.scene.selected_node_id() == model.root_id
+    view.setFocus()
+    qtbot.keyClick(view, Qt.Key.Key_Tab)
+    (child,) = model.children_of(model.root_id)
+    assert window.scene.selected_node_id() == child
+    assert window.scene.editing_node_id == child
+    # Tab again (focus is in the editor now): adds a grandchild to the new selection
+    qtbot.keyClick(view, Qt.Key.Key_Tab)
+    (grandchild,) = model.children_of(child)
+    assert window.scene.editing_node_id == grandchild
+    old_item = window.scene.node_item(child)
+    assert old_item is not None and not old_item.is_editing
+    assert old_item.text_item.toPlainText() == ""
+    assert_scene_matches_model(window.controller)
+
+
+def test_tab_without_selection_does_nothing(window: MainWindow, qtbot: QtBot) -> None:
+    window.scene.clearSelection()
+    window.view.setFocus()
+    qtbot.keyClick(window.view, Qt.Key.Key_Tab)
+    assert len(window.controller.document.model) == 1
+    assert window.controller.undo_stack.undo_count == 0
+
+
+def test_edit_button_enters_edit_mode_without_mutation(window: MainWindow, qtbot: QtBot) -> None:
+    c = window.controller
+    cmd = AddChildCommand(c.document.model.root_id, "Ann")
+    c.push(cmd)
+    view = window.view
+    item = window.scene.node_item(cmd.node_id)
+    assert item is not None
+    qtbot.mouseMove(view.viewport(), QPoint(1, 1))
+    centre = view.mapFromScene(item.box_rect().translated(item.pos()).center())
+    qtbot.mouseMove(view.viewport(), centre)
+    overlay = item.overlay
+    assert overlay is not None
+    runs = c.pipeline_runs
+    qtbot.mouseClick(
+        view.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=button_vp_rect(window, overlay.edit_button).center().toPoint(),
+    )
+    assert item.is_editing and window.scene.editing_node_id == cmd.node_id
+    assert window.scene.selected_node_id() == cmd.node_id
+    assert c.pipeline_runs == runs and c.undo_stack.undo_count == 1
+
+
+def test_read_only_document_refuses_add_child(qtbot: QtBot) -> None:
+    doc = TreeDocument.new()
+    doc.read_only = True
+    w = MainWindow(doc)
+    qtbot.addWidget(w)
+    w.show()
+    qtbot.waitExposed(w)
+    root = doc.model.root_id
+    assert w.add_child(root) is None
+    w.scene.select_node(root)
+    w.add_child_to_selection()
+    w.edit_node(root)
+    assert len(doc.model) == 1
+    assert w.scene.editing_node_id is None
+    assert not w.scene.is_animating()
+
+
+def test_undo_after_ui_add_child_drops_editing_item(window: MainWindow, qtbot: QtBot) -> None:
+    new_id = window.add_child(window.controller.document.model.root_id)
+    assert new_id is not None and window.scene.editing_node_id == new_id
+    assert window.controller.undo_stack.undo()
+    assert window.scene.node_item(new_id) is None
+    assert window.scene.editing_node_id is None
+    assert_scene_matches_model(window.controller)
+
+
+def test_many_ui_adds_end_consistent(window: MainWindow, qtbot: QtBot) -> None:
+    rng = random.Random(5)
+    model = window.controller.document.model
+    ids = [model.root_id]
+    for _ in range(25):
+        new_id = window.add_child(rng.choice(ids))
+        assert new_id is not None
+        ids.append(new_id)
+    qtbot.waitUntil(lambda: not window.scene.is_animating(), timeout=2000)
+    assert_scene_matches_model(window.controller)
+    for item in window.scene.node_items().values():
+        assert item.transform().isIdentity()

@@ -312,6 +312,7 @@ def test_pipeline_calls_only_in_controller() -> None:
     assert offenders == []
 
 
+@pytest.mark.pipeline_errors_expected
 def test_stage_error_isolated_but_visible(
     controller: Controller, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

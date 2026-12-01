@@ -1,4 +1,4 @@
-"""Tests for NodeItem, EdgeItem, TreeScene and TreeView (M4), offscreen."""
+"""Tests for NodeItem, EdgeItem, TreeScene and TreeView (M4, M5), offscreen."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import itertools
 import math
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QGraphicsItem
 from pytestqt.qtbot import QtBot
 
 from gentree.core.layout import DEFAULT_CONFIG, box_size_for_content, clamp_size, compute
@@ -16,8 +16,8 @@ from gentree.core.model import Node, TreeModel, new_node_id
 from gentree.core.schema import ViewState
 from gentree.ui import theme
 from gentree.ui.edge_item import EdgeItem
-from gentree.ui.node_item import NodeItem
-from gentree.ui.tree_scene import TreeScene
+from gentree.ui.node_item import HOVER_HIDE_DELAY_MS, NodeItem, OverlayButton
+from gentree.ui.tree_scene import MOVE_ANIMATION_MS, TreeScene
 from gentree.ui.tree_view import MAX_ZOOM, MIN_ZOOM, TreeView, clamp_zoom
 
 CFG = DEFAULT_CONFIG
@@ -438,3 +438,378 @@ def test_apply_view_state_clamps_zoom(view: TreeView) -> None:
     assert state.zoom == pytest.approx(1.25)
     assert state.center_x == pytest.approx(200.0, abs=2)
     assert state.center_y == pytest.approx(150.0, abs=2)
+
+
+# ------------------------------------------------------------- M5: hover overlay
+def vp_rect(view: TreeView, item: OverlayButton) -> QRectF:
+    """The button's rectangle in viewport pixels."""
+    return item.deviceTransform(view.viewportTransform()).mapRect(item.button_rect())
+
+
+def vp_box(view: TreeView, node: NodeItem) -> QRectF:
+    return view.mapFromScene(node.box_rect().translated(node.pos())).boundingRect().toRectF()
+
+
+def node_centre_vp(view: TreeView, node: NodeItem) -> QPoint:
+    return view.mapFromScene(node.box_rect().translated(node.pos()).center())
+
+
+def hover(view: TreeView, qtbot: QtBot, pos: QPoint) -> None:
+    """Move the pointer to ``pos`` (via a corner, so a move event is always generated)."""
+    qtbot.mouseMove(view.viewport(), QPoint(1, 1))
+    qtbot.mouseMove(view.viewport(), pos)
+
+
+def test_node_accepts_hover_and_overlay_is_lazy(app: QApplication) -> None:
+    item = NodeItem(new_node_id(), "x")
+    assert item.acceptHoverEvents()
+    assert item.overlay is None and not item.overlay_visible()
+    assert item.childItems() == [item.text_item]  # nothing extra until first hover
+    overlay = item.ensure_overlay()
+    assert item.ensure_overlay() is overlay
+    assert not overlay.isVisible()
+    assert overlay.add_button.label == "+ Child"
+    assert overlay.edit_button.label == "Edit"
+
+
+def test_hover_shows_overlay_and_timer_hides_it(view: TreeView, qtbot: QtBot) -> None:
+    node = next(iter(view.tree_scene.node_items().values()))
+    hover(view, qtbot, node_centre_vp(view, node))
+    assert node.overlay_visible()
+    assert node.zValue() > 1.0  # drawn above its neighbours while hovered
+    overlay = node.overlay
+    assert overlay is not None
+    assert overlay.hide_timer.interval() == HOVER_HIDE_DELAY_MS == 150
+    assert overlay.hide_timer.isSingleShot()
+    # leave: still visible right away, hidden once the 150 ms timer fires
+    qtbot.mouseMove(view.viewport(), QPoint(2, 2))
+    assert node.overlay_visible()
+    assert overlay.hide_timer.isActive()
+    qtbot.waitUntil(lambda: not node.overlay_visible(), timeout=1000)
+    assert node.zValue() == 1.0
+
+
+def test_hide_timer_duration(view: TreeView, qtbot: QtBot) -> None:
+    node = next(iter(view.tree_scene.node_items().values()))
+    node.show_overlay()
+    overlay = node.overlay
+    assert overlay is not None
+    overlay.schedule_hide()
+    qtbot.wait(60)
+    assert node.overlay_visible()
+    qtbot.waitUntil(lambda: not node.overlay_visible(), timeout=1000)
+
+
+def test_reentering_cancels_hide(view: TreeView, qtbot: QtBot) -> None:
+    node = next(iter(view.tree_scene.node_items().values()))
+    centre = node_centre_vp(view, node)
+    hover(view, qtbot, centre)
+    qtbot.mouseMove(view.viewport(), QPoint(2, 2))
+    overlay = node.overlay
+    assert overlay is not None and overlay.hide_timer.isActive()
+    qtbot.mouseMove(view.viewport(), centre)
+    assert not overlay.hide_timer.isActive()
+    qtbot.wait(250)
+    assert node.overlay_visible()
+
+
+def test_moving_onto_buttons_keeps_overlay(view: TreeView, qtbot: QtBot) -> None:
+    node = next(iter(view.tree_scene.node_items().values()))
+    hover(view, qtbot, node_centre_vp(view, node))
+    overlay = node.overlay
+    assert overlay is not None
+    for button in (overlay.add_button, overlay.edit_button):
+        qtbot.mouseMove(view.viewport(), vp_rect(view, button).center().toPoint())
+        qtbot.wait(250)
+        assert node.overlay_visible()
+        assert button.is_hovered
+
+
+@pytest.mark.parametrize("zoom", [0.2, 0.5, 1.0, 2.0, 3.0])
+def test_buttons_positions_and_counter_scaling(view: TreeView, zoom: float) -> None:
+    node = next(iter(view.tree_scene.node_items().values()))
+    node.show_overlay()
+    overlay = node.overlay
+    assert overlay is not None
+    view.set_zoom(zoom, node.box_rect().translated(node.pos()).center())
+    assert view.zoom() == pytest.approx(zoom)
+    box = vp_box(view, node)
+    add = vp_rect(view, overlay.add_button)
+    edit = vp_rect(view, overlay.edit_button)
+    # constant on-screen size at every zoom
+    for button, r in ((overlay.add_button, add), (overlay.edit_button, edit)):
+        w, h = button.button_size()
+        assert r.width() == pytest.approx(w, abs=1.0)
+        assert r.height() == pytest.approx(h, abs=1.0)
+        assert h == theme.BUTTON_HEIGHT
+    # + Child: centred below the box
+    assert add.center().x() == pytest.approx(box.center().x(), abs=1.5)
+    assert add.top() == pytest.approx(box.bottom() + theme.BUTTON_GAP, abs=1.5)
+    assert add.top() > box.bottom()
+    # Edit: on the top-right corner
+    assert edit.center().x() == pytest.approx(box.right(), abs=1.5)
+    assert edit.center().y() == pytest.approx(box.top(), abs=1.5)
+
+
+def test_overlay_follows_box_resize(app: QApplication) -> None:
+    item = NodeItem(new_node_id(), "a")
+    overlay = item.ensure_overlay()
+    item.set_label("A much longer name that widens the box")
+    w, h = item.box_size()
+    assert overlay.add_button.pos() == QPointF(w / 2, h)
+    assert overlay.edit_button.pos() == QPointF(w, 0)
+
+
+class _Host:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def request_add_child(self, node_id: str) -> None:
+        self.calls.append(("add", node_id))
+
+    def request_edit(self, node_id: str) -> None:
+        self.calls.append(("edit", node_id))
+
+
+def test_buttons_forward_to_host(app: QApplication) -> None:
+    host = _Host()
+    item = NodeItem("n1", "a", host=host)
+    overlay = item.ensure_overlay()
+    overlay.add_button.clicked.emit()
+    overlay.edit_button.clicked.emit()
+    assert host.calls == [("add", "n1"), ("edit", "n1")]
+    NodeItem("n2").ensure_overlay().add_button.clicked.emit()  # no host: no-op
+
+
+def test_scene_reemits_button_clicks(view: TreeView, qtbot: QtBot) -> None:
+    scene = view.tree_scene
+    node = next(iter(scene.node_items().values()))
+    node.show_overlay()
+    overlay = node.overlay
+    assert overlay is not None
+    with qtbot.waitSignal(scene.add_child_requested) as blocker:
+        qtbot.mouseClick(
+            view.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=vp_rect(view, overlay.add_button).center().toPoint(),
+        )
+    assert blocker.args == [node.node_id]
+    with qtbot.waitSignal(scene.edit_requested) as blocker:
+        qtbot.mouseClick(
+            view.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=vp_rect(view, overlay.edit_button).center().toPoint(),
+        )
+    assert blocker.args == [node.node_id]
+
+
+def test_press_and_release_outside_button_does_not_click(view: TreeView, qtbot: QtBot) -> None:
+    node = next(iter(view.tree_scene.node_items().values()))
+    node.show_overlay()
+    overlay = node.overlay
+    assert overlay is not None
+    fired: list[bool] = []
+    overlay.add_button.clicked.connect(lambda: fired.append(True))
+    r = vp_rect(view, overlay.add_button)
+    qtbot.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=r.center().toPoint())
+    qtbot.mouseRelease(
+        view.viewport(), Qt.MouseButton.LeftButton, pos=r.bottomRight().toPoint() + QPoint(40, 40)
+    )
+    assert fired == []
+
+
+# ------------------------------------------------------------- M5: selection
+def test_click_selects_node_and_pen_changes(view: TreeView, qtbot: QtBot) -> None:
+    scene = view.tree_scene
+    items = list(scene.node_items().values())
+    target = items[1]
+    normal = target.border_pen().color()
+    qtbot.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=node_centre_vp(view, target))
+    assert scene.selected_node_id() == target.node_id
+    assert target.border_pen().color() == theme.selection_border()
+    assert target.border_pen().color() != normal
+    other = items[2]
+    qtbot.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=node_centre_vp(view, other))
+    assert scene.selected_node_id() == other.node_id
+    assert not target.isSelected()
+
+
+def test_select_node_is_exclusive(view: TreeView) -> None:
+    scene = view.tree_scene
+    a, b = list(scene.node_items())[:2]
+    scene.select_node(a)
+    scene.select_node(b)
+    assert scene.selected_node_id() == b
+    scene.select_node("missing")
+    assert scene.selected_node_id() == b
+    node_a = scene.node_item(a)
+    assert node_a is not None
+    node_a.setSelected(True)
+    assert scene.selected_node_id() is None  # two selected: no single target
+
+
+def test_escape_clears_selection(view: TreeView, qtbot: QtBot) -> None:
+    scene = view.tree_scene
+    scene.select_node(next(iter(scene.node_items())))
+    view.setFocus()
+    QApplication.sendEvent(
+        view, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+    )
+    assert scene.selected_node_id() is None
+
+
+def test_tab_emits_add_child_key(view: TreeView, qtbot: QtBot) -> None:
+    with qtbot.waitSignal(view.add_child_key, timeout=500):
+        QApplication.sendEvent(
+            view, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier)
+        )
+
+
+def test_nodes_not_movable(view: TreeView) -> None:
+    for item in view.tree_scene.node_items().values():
+        assert not item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable
+        assert item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
+
+
+# ------------------------------------------------------------- M5: edit hook
+def test_begin_and_end_edit(app: QApplication) -> None:
+    item = NodeItem(new_node_id(), "Ann")
+    assert item.text_item.textInteractionFlags() == Qt.TextInteractionFlag.NoTextInteraction
+    item.begin_edit()
+    assert item.is_editing
+    assert item.text_item.textInteractionFlags() == Qt.TextInteractionFlag.TextEditorInteraction
+    assert item.text_item.textCursor().selectedText() == "Ann"
+    item.begin_edit()  # idempotent
+    item.text_item.setPlainText("typed but not committed")
+    item.end_edit()
+    assert not item.is_editing
+    assert item.text_item.textInteractionFlags() == Qt.TextInteractionFlag.NoTextInteraction
+    assert item.text_item.toPlainText() == "Ann"  # M5: no commit (M6)
+    assert item.box_size() == NodeItem(new_node_id(), "Ann").box_size()
+
+
+def test_scene_single_editing_node(view: TreeView) -> None:
+    scene = view.tree_scene
+    a, b = list(scene.node_items())[:2]
+    assert scene.begin_edit(a)
+    assert scene.editing_node_id == a
+    assert scene.begin_edit(b)
+    item_a, item_b = scene.node_item(a), scene.node_item(b)
+    assert item_a is not None and item_b is not None
+    assert not item_a.is_editing and item_b.is_editing
+    assert not scene.begin_edit("missing")
+    scene.end_edit()
+    assert scene.editing_node_id is None and not item_b.is_editing
+
+
+# ------------------------------------------------------------- M5: animation
+def _sync(scene: TreeScene, model: TreeModel) -> dict[str, tuple[float, float]]:
+    positions = compute(model, scene.measure(model), CFG)
+    scene.sync(model, positions)
+    return positions
+
+
+def test_animate_moves_keeps_final_positions(app: QApplication, qtbot: QtBot) -> None:
+    model, ids = make_tree([0, 0, 1])  # root -> a, b; a -> a1
+    scene = TreeScene()
+    _sync(scene, model)
+    old = {nid: QPointF(scene.node_items()[nid].pos()) for nid in ids}
+    model.insert_node(ids[1], new_node_id(), "a2")  # test-only direct mutation
+    with scene.animate_moves():
+        final = _sync(scene, model)
+    assert scene.is_animating()
+    assert scene.animation.duration() == MOVE_ANIMATION_MS == 150
+    for nid, item in scene.node_items().items():
+        # authoritative geometry is final immediately
+        assert (item.pos().x(), item.pos().y()) == final[nid]
+    moved = [nid for nid in ids if old[nid] != scene.node_items()[nid].pos()]
+    assert moved, "fixture should move existing nodes"
+    for nid in moved:
+        item = scene.node_items()[nid]
+        dx, dy = item.visual_offset()
+        assert (dx, dy) != (0.0, 0.0)
+        drawn = item.sceneBoundingRect().topLeft() - item.boundingRect().topLeft()
+        assert drawn.x() == pytest.approx(old[nid].x(), abs=1e-6)
+    qtbot.waitUntil(lambda: not scene.is_animating(), timeout=2000)
+    for nid, item in scene.node_items().items():
+        assert item.visual_offset() == (0.0, 0.0)
+        assert item.transform().isIdentity()
+        assert item.sceneBoundingRect() == item.boundingRect().translated(item.pos())
+        assert (item.pos().x(), item.pos().y()) == final[nid]
+    for edge in scene.edge_items().values():
+        assert edge.drawn_points == edge.points
+
+
+def test_new_node_appears_in_place(app: QApplication) -> None:
+    model, ids = make_tree([0, 0, 1])
+    scene = TreeScene()
+    _sync(scene, model)
+    new_id = new_node_id()
+    model.insert_node(ids[1], new_id, "a2")
+    with scene.animate_moves():
+        final = _sync(scene, model)
+    assert scene.is_animating()
+    item = scene.node_items()[new_id]
+    assert item.transform().isIdentity()
+    assert (item.scenePos().x(), item.scenePos().y()) == final[new_id]
+
+
+def test_no_animation_outside_block_or_when_disabled(app: QApplication) -> None:
+    model, ids = make_tree([0, 0, 1])
+    scene = TreeScene()
+    _sync(scene, model)
+    model.insert_node(ids[1], new_node_id(), "a2")
+    _sync(scene, model)
+    assert not scene.is_animating()
+    scene.animations_enabled = False
+    model.insert_node(ids[1], new_node_id(), "a3")
+    with scene.animate_moves():
+        _sync(scene, model)
+    assert not scene.is_animating()
+    for item in scene.node_items().values():
+        assert item.transform().isIdentity()
+
+
+def test_edges_follow_animation_and_finish_exactly(app: QApplication, qtbot: QtBot) -> None:
+    model, ids = make_tree([0, 0, 1])
+    scene = TreeScene()
+    _sync(scene, model)
+    model.insert_node(ids[1], new_node_id(), "a2")
+    with scene.animate_moves():
+        _sync(scene, model)
+    edge_b = scene.edge_item(ids[2])
+    assert edge_b is not None
+    assert edge_b.drawn_points != edge_b.points  # b moved: its edge is drawn mid-animation
+    qtbot.waitUntil(lambda: not scene.is_animating(), timeout=2000)
+    assert edge_b.drawn_points == edge_b.points
+
+
+def test_interrupted_animation_hands_over(app: QApplication, qtbot: QtBot) -> None:
+    model, ids = make_tree([0, 0, 1])
+    scene = TreeScene()
+    _sync(scene, model)
+    for name in ("a2", "a3", "a4"):
+        model.insert_node(ids[1], new_node_id(), name)
+        with scene.animate_moves():
+            final = _sync(scene, model)
+        assert scene.is_animating()
+    qtbot.waitUntil(lambda: not scene.is_animating(), timeout=2000)
+    for nid, item in scene.node_items().items():
+        assert (item.pos().x(), item.pos().y()) == final[nid]
+        assert item.transform().isIdentity()
+
+
+def test_content_rect_uses_final_geometry(app: QApplication) -> None:
+    model, ids = make_tree([0, 0, 1])
+    scene = TreeScene()
+    _sync(scene, model)
+    model.insert_node(ids[1], new_node_id(), "a2")
+    with scene.animate_moves():
+        _sync(scene, model)
+    expected = QRectF()
+    for item in scene.node_items().values():
+        expected = expected.united(item.boundingRect().translated(item.pos()))
+    assert scene.content_rect() == expected
+    scene.finish_animation()
+    assert not scene.is_animating()
+    assert scene.content_rect() == scene.itemsBoundingRect()
