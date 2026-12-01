@@ -9,8 +9,8 @@ from __future__ import annotations
 import itertools
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 from pytestqt.qtbot import QtBot
 
@@ -341,21 +341,74 @@ def test_edit_button_on_other_node_commits_first(window: MainWindow, qtbot: QtBo
     assert window.scene.editing_node_id == ids[2]
 
 
-def test_real_window_deactivation_keeps_edit(window: MainWindow, qtbot: QtBot) -> None:
-    root = window.controller.document.model.root_id
-    type_text(window, "Half")
+def _activate_other_window(qtbot: QtBot) -> QWidget:
     other = QWidget()
     qtbot.addWidget(other)
     other.show()
     other.activateWindow()
     qtbot.wait(50)
-    # Builder's decision: deactivation does not commit; the edit continues.
-    assert window.controller.document.model.node(root).name == ""
-    assert window.scene.editing_node_id == root
+    return other
+
+
+def test_real_window_deactivation_commits_once(window: MainWindow, qtbot: QtBot) -> None:
+    """Orchestrator decision (CLAUDE.md literally): any focus loss commits."""
+    c = window.controller
+    root = c.document.model.root_id
+    type_text(window, "Half")
+    other = _activate_other_window(qtbot)
+    assert c.document.model.node(root).name == "Half"
+    assert window.scene.editing_node_id is None
+    assert c.undo_stack.undo_count == 1
+    # Switching back and forth again commits nothing more.
     window.activateWindow()
     qtbot.wait(50)
-    press(window, Qt.Key.Key_Return)
-    assert window.controller.document.model.node(root).name == "Half"
+    other.activateWindow()
+    qtbot.wait(50)
+    window.close()
+    assert c.undo_stack.undo_count == 1
+    assert c.document.model.node(root).name == "Half"
+
+
+def test_deactivation_with_unchanged_name_is_noop(window: MainWindow, qtbot: QtBot) -> None:
+    c = window.controller
+    runs = c.pipeline_runs
+    _activate_other_window(qtbot)  # the new root edit is left with an unchanged ""
+    assert window.scene.editing_node_id is None
+    assert c.undo_stack.undo_count == 0 and c.pipeline_runs == runs
+
+
+def test_deactivation_with_nothing_edited_does_nothing(window: MainWindow, qtbot: QtBot) -> None:
+    c, _root, _ids = three_siblings(window)
+    runs, undo = c.pipeline_runs, c.undo_stack.undo_count
+    _activate_other_window(qtbot)
+    window.activateWindow()
+    qtbot.wait(50)
+    window.close()
+    assert c.pipeline_runs == runs and c.undo_stack.undo_count == undo
+
+
+def test_popup_menu_while_editing_commits_once(window: MainWindow, qtbot: QtBot) -> None:
+    c = window.controller
+    root = c.document.model.root_id
+    type_text(window, "Menu")
+    menu = window.menuBar().actions()[0].menu()
+    assert menu is not None
+    menu.popup(window.mapToGlobal(QPoint(20, 20)))
+    qtbot.waitUntil(menu.isVisible, timeout=1000)
+    qtbot.wait(20)
+    assert c.document.model.node(root).name == "Menu"
+    assert c.undo_stack.undo_count == 1
+    menu.close()
+    qtbot.wait(50)
+    window.close()
+    assert c.undo_stack.undo_count == 1
+
+
+def test_close_with_unchanged_edit_is_noop(window: MainWindow) -> None:
+    c = window.controller
+    runs = c.pipeline_runs
+    window.close()
+    assert c.undo_stack.undo_count == 0 and c.pipeline_runs == runs
 
 
 def test_closing_window_while_editing_keeps_typed_name(window: MainWindow, qtbot: QtBot) -> None:
@@ -428,3 +481,165 @@ def test_read_only_never_edits(qtbot: QtBot) -> None:
     assert w.scene.editing_node_id is None
     assert w.rename_node(root, "x") is False
     assert doc.model.node(root).name == ""
+
+
+# ------------------------------------------- overlay click latch (defect 1 fix)
+def _button(w: MainWindow, qtbot: QtBot, nid: str, which: str) -> tuple[NodeItem, QPoint]:
+    w.view.ensure_node_visible(nid)
+    it = hover(w, qtbot, nid)
+    ov = it.overlay
+    assert ov is not None
+    b = ov.add_button if which == "add" else ov.edit_button
+    p = btn_vp(w, b).center().toPoint()
+    assert w.view.viewport().rect().contains(p)
+    qtbot.mouseMove(w.view.viewport(), p)
+    return it, p
+
+
+def real_double_click(w: MainWindow, qtbot: QtBot, p: QPoint) -> None:
+    """Press, release, double-click, release: the sequence a real double click
+    produces (QTest.mouseDClick sends only the double-click event, no release)."""
+    vp = w.view.viewport()
+    qtbot.mouseClick(vp, Qt.MouseButton.LeftButton, pos=p)
+    left = Qt.MouseButton.LeftButton
+    for etype, buttons in (
+        (QEvent.Type.MouseButtonDblClick, left),
+        (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+    ):
+        local = QPointF(p)
+        ev = QMouseEvent(etype, local, QPointF(vp.mapToGlobal(p)), left, buttons, NOMOD)
+        QApplication.sendEvent(vp, ev)
+
+
+def _children(c: Controller) -> dict[str, int]:
+    return {n.id: len(n.children) for n in c.document.model.nodes()}
+
+
+@pytest.mark.parametrize("zoom", [0.2, 1.0, 3.0])
+@pytest.mark.parametrize("which", ["add", "edit"])
+def test_click_on_shifting_node_acts_once_at_zoom(
+    window: MainWindow, qtbot: QtBot, zoom: float, which: str
+) -> None:
+    c, _root, ids = three_siblings(window)
+    a, _b, cc = ids
+    window.view.set_zoom(zoom)
+    window.view.ensure_node_visible(cc)
+    window.edit_node(a)
+    type_text(window, "W" * 40)
+    it, p = _button(window, qtbot, cc, which)
+    old_x = it.pos().x()
+    before = _children(c)
+    qtbot.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, pos=p)
+    assert c.document.model.node(a).name == "W" * 40
+    assert it.pos().x() > old_x  # the target moved during the click
+    after = _children(c)
+    if which == "add":
+        assert after[cc] == before[cc] + 1
+        assert sum(after.values()) == sum(before.values()) + 1
+        assert c.undo_stack.undo_count == 5
+    else:
+        assert after == before
+        assert window.scene.editing_node_id == cc
+        assert c.undo_stack.undo_count == 4  # 3 adds + the rename only
+
+
+@pytest.mark.parametrize("which", ["add", "edit"])
+def test_drag_off_cancels_and_drag_back_clicks(
+    window: MainWindow, qtbot: QtBot, which: str
+) -> None:
+    c, _root, ids = three_siblings(window)
+    vp = window.view.viewport()
+    _it, p = _button(window, qtbot, ids[1], which)
+    undo = c.undo_stack.undo_count
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=p)
+    far = empty_point(window)
+    qtbot.mouseMove(vp, far)
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=far)
+    assert c.undo_stack.undo_count == undo
+    assert window.scene.editing_node_id is None
+    # press, wander off, come back, release: counts once
+    _it, p = _button(window, qtbot, ids[1], which)
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=p)
+    qtbot.mouseMove(vp, empty_point(window))
+    qtbot.mouseMove(vp, p)
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=p)
+    if which == "add":
+        assert len(c.document.model.node(ids[1]).children) == 1
+        assert c.undo_stack.undo_count == undo + 1
+    else:
+        assert window.scene.editing_node_id == ids[1]
+        assert c.undo_stack.undo_count == undo
+
+
+def test_release_after_shift_far_from_press_cancels(window: MainWindow, qtbot: QtBot) -> None:
+    """The latch must not turn a far-away release into a click."""
+    c, _root, ids = three_siblings(window)
+    vp = window.view.viewport()
+    window.edit_node(ids[0])
+    type_text(window, "W" * 40)
+    _it, p = _button(window, qtbot, ids[2], "add")
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=p)  # commits, shifts 'c'
+    assert c.document.model.node(ids[0]).name == "W" * 40
+    far = QPoint(p.x(), max(2, p.y() - 200))
+    qtbot.mouseMove(vp, far)
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=far)
+    assert len(c.document.model.node(ids[2]).children) == 0
+    assert c.undo_stack.undo_count == 4
+
+
+def test_two_overlays_visible_only_pressed_node_acts(window: MainWindow, qtbot: QtBot) -> None:
+    """Hover 'b' then 'c' (b's overlay lingers 150 ms); a commit-induced relayout
+    during the click must not make b's button act."""
+    c, _root, ids = three_siblings(window)
+    _a, b, cc = ids
+    window.edit_node(ids[0])
+    type_text(window, "W" * 40)
+    ib = hover(window, qtbot, b)
+    ic, p = _button(window, qtbot, cc, "add")
+    assert ib.overlay_visible() and ic.overlay_visible()
+    qtbot.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, pos=p)
+    m = c.document.model
+    assert len(m.node(cc).children) == 1
+    assert len(m.node(b).children) == 0
+    assert sum(_children(c).values()) == 4
+
+
+@pytest.mark.parametrize("which", ["add", "edit"])
+def test_double_click_button_bounded(window: MainWindow, qtbot: QtBot, which: str) -> None:
+    c, root, ids = three_siblings(window)
+    _it, p = _button(window, qtbot, ids[1], which)
+    before = sum(_children(c).values())
+    undo = c.undo_stack.undo_count
+    real_double_click(window, qtbot, p)
+    qtbot.wait(20)
+    m = c.document.model
+    m.check_invariants()
+    added = sum(_children(c).values()) - before
+    if which == "add":
+        assert 1 <= added <= 2
+        assert len(m.node(ids[1]).children) == added  # all under the clicked node
+        assert c.undo_stack.undo_count == undo + added  # no stray renames
+    else:
+        assert added == 0
+        assert c.undo_stack.undo_count == undo
+        assert window.scene.editing_node_id == ids[1]
+    assert_layout_ok(c)
+    assert m.node(root).children == ids
+
+
+def test_latched_click_after_programmatic_relayout_during_hold(
+    window: MainWindow, qtbot: QtBot
+) -> None:
+    c, root, ids = three_siblings(window)
+    vp = window.view.viewport()
+    it, p = _button(window, qtbot, ids[2], "add")
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=p)
+    old = QPointF(it.pos())
+    assert c.push(AddChildCommand(ids[0], "x"))  # moves things while the button is held
+    assert c.push(AddChildCommand(ids[0], "y"))
+    assert it.pos() != old
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=p)
+    assert len(c.document.model.node(ids[2]).children) == 1
+    assert sum(_children(c).values()) == 6
+    c.document.model.check_invariants()
+    assert root
