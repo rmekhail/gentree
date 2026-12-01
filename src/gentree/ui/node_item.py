@@ -13,8 +13,11 @@ Hovering a box shows a :class:`HoverOverlay` child item with two buttons,
 The overlay is created lazily on first hover and hidden 150 ms after the
 pointer leaves the box and its buttons. Buttons ignore the view's zoom
 (``ItemIgnoresTransformations``), so they keep a constant on-screen size.
-Clicks are forwarded to the item's :class:`NodeHost` (the scene); the item
-itself never touches the model.
+
+The label is a :class:`NameEditor`. In edit mode, Enter or focus loss asks the
+host to commit, Shift+Enter inserts a newline and Esc asks it to cancel.
+Clicks and edit requests are forwarded to the item's :class:`NodeHost` (the
+scene); the item itself never touches the model.
 """
 
 from __future__ import annotations
@@ -25,10 +28,13 @@ from typing import Final, Protocol
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
+    QFocusEvent,
     QFontMetricsF,
+    QKeyEvent,
     QPainter,
     QPen,
     QTextCursor,
+    QTextDocument,
     QTextOption,
     QTransform,
 )
@@ -45,13 +51,22 @@ from PySide6.QtWidgets import (
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Size, box_size_for_content
 from gentree.ui import theme
 
-__all__ = ["HOVER_HIDE_DELAY_MS", "HoverOverlay", "NodeHost", "NodeItem", "OverlayButton"]
+__all__ = [
+    "HOVER_HIDE_DELAY_MS",
+    "HoverOverlay",
+    "NameEditor",
+    "NodeHost",
+    "NodeItem",
+    "OverlayButton",
+    "editor_text",
+]
 
 NODE_Z: Final = 1.0
 HOVER_Z: Final = 2.0  # a hovered node (and its overlay) is drawn above its neighbours
 HOVER_HIDE_DELAY_MS: Final = 150
 ADD_CHILD_LABEL: Final = "+ Child"
 EDIT_LABEL: Final = "Edit"
+PARAGRAPH_SEPARATOR: Final = "\u2029"  # QTextDocument's block separator in raw text
 
 
 class NodeHost(Protocol):
@@ -60,6 +75,10 @@ class NodeHost(Protocol):
     def request_add_child(self, node_id: str) -> None: ...
 
     def request_edit(self, node_id: str) -> None: ...
+
+    def request_commit(self, node_id: str) -> None: ...
+
+    def request_cancel(self, node_id: str) -> None: ...
 
 
 class OverlayButton(QGraphicsObject):
@@ -213,6 +232,56 @@ class HoverOverlay(QGraphicsObject):
         self._node.on_overlay_hidden()
 
 
+def editor_text(document: QTextDocument) -> str:
+    """The plain text of an edited label: paragraph breaks become ``\n``.
+
+    Unlike ``toPlainText`` this keeps every other character verbatim (no-break
+    spaces, U+2028 line separators).
+    """
+    return document.toRawText().replace(PARAGRAPH_SEPARATOR, "\n")
+
+
+class NameEditor(QGraphicsTextItem):
+    """The label of a :class:`NodeItem`, which doubles as its in-place editor.
+
+    While editable: Enter commits, Shift+Enter inserts a newline, Esc cancels and
+    losing focus (except to another window or a popup) commits. The editor only
+    reports these to its node; it never touches the model.
+    """
+
+    def __init__(self, node: NodeItem) -> None:
+        super().__init__(node)
+        self._node = node
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
+        if not self._node.is_editing:
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.textCursor().insertText("\n")
+            else:
+                self._node.on_editor_commit()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape:
+            self._node.on_editor_cancel()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802 - Qt override
+        super().focusOutEvent(event)
+        if event.reason() in (
+            Qt.FocusReason.ActiveWindowFocusReason,
+            Qt.FocusReason.PopupFocusReason,
+        ):
+            return  # temporary: editing resumes when the window/popup gives focus back
+        if self._node.is_editing:
+            self._node.on_editor_commit()
+
+
 class NodeItem(QGraphicsItem):
     """Rounded box (radius 8) with a wrapped, auto-direction name label.
 
@@ -237,10 +306,11 @@ class NodeItem(QGraphicsItem):
         self._size: Size = (config.min_box_w, config.min_box_h)
         self._overlay: HoverOverlay | None = None
         self._editing = False
+        self._edit_start_text = ""
         self.setZValue(NODE_Z)
         self.setAcceptHoverEvents(True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
-        self._text = QGraphicsTextItem(self)
+        self._text = NameEditor(self)
         self._text.setFont(theme.node_font())
         self._text.setDefaultTextColor(theme.node_text())
         option = QTextOption()
@@ -363,21 +433,28 @@ class NodeItem(QGraphicsItem):
         return self._editing
 
     def begin_edit(self) -> None:
-        """Make the label editable, focus it and select all of its text.
-
-        M5 hook only: committing (Enter, focus loss) and Shift+Enter/Esc are M6.
-        """
+        """Make the label editable, focus it and select all of its text."""
         if self._editing:
             return
         self._editing = True
+        self._edit_start_text = editor_text(self._text.document())
         self._text.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
         self._text.setFocus(Qt.FocusReason.OtherFocusReason)
         cursor = self._text.textCursor()
         cursor.select(QTextCursor.SelectionType.Document)
         self._text.setTextCursor(cursor)
 
+    def edited_text(self) -> str:
+        """The name to commit: the label verbatim if the text was not changed."""
+        current = editor_text(self._text.document())
+        return self.label if current == self._edit_start_text else current
+
     def end_edit(self) -> None:
-        """Leave edit mode, restoring the displayed text to the current label."""
+        """Leave edit mode, restoring the displayed text to the current label.
+
+        The caller decides whether :meth:`edited_text` is committed (the scene
+        reads it before calling this).
+        """
         if not self._editing:
             return
         self._editing = False
@@ -387,6 +464,14 @@ class NodeItem(QGraphicsItem):
         self._text.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self._text.clearFocus()
         self._measure()
+
+    def on_editor_commit(self) -> None:
+        if self._host is not None:
+            self._host.request_commit(self.node_id)
+
+    def on_editor_cancel(self) -> None:
+        if self._host is not None:
+            self._host.request_cancel(self.node_id)
 
     # ------------------------------------------------------------ geometry
     def box_rect(self) -> QRectF:

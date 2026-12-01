@@ -41,6 +41,7 @@ __all__ = [
     "TreeDocument",
     "TreeEncodeError",
     "ViewState",
+    "check_encodable",
     "dump_document",
     "is_valid_node_id",
     "load_document",
@@ -125,6 +126,11 @@ def _check_text(value: str, what: str) -> None:
             f"{what} contains characters that cannot be saved "
             f"(invalid Unicode at position {exc.start})"
         ) from None
+
+
+def check_encodable(value: str, what: str = "The name") -> None:
+    """Raise :class:`TreeEncodeError` if ``value`` could not be saved (e.g. lone surrogates)."""
+    _check_text(value, what)
 
 
 def dump_document(doc: TreeDocument) -> FileDict:

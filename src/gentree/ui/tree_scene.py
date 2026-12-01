@@ -52,6 +52,9 @@ class TreeScene(QGraphicsScene):
     edit_requested = Signal(str)
     """A node's **Edit** button was clicked (argument: the node's id)."""
 
+    rename_requested = Signal(str, str)
+    """An edit was committed with a changed name (arguments: node id, new name)."""
+
     def __init__(self, config: LayoutConfig = DEFAULT_CONFIG, parent: QObject | None = None):
         super().__init__(parent)
         self._config = config
@@ -106,6 +109,14 @@ class TreeScene(QGraphicsScene):
     def request_edit(self, node_id: str) -> None:
         self.edit_requested.emit(node_id)
 
+    def request_commit(self, node_id: str) -> None:
+        if node_id == self._editing:
+            self.commit_edit()
+
+    def request_cancel(self, node_id: str) -> None:
+        if node_id == self._editing:
+            self.end_edit()
+
     # ----------------------------------------------------------- selection
     def selected_node_id(self) -> str | None:
         """The id of the selected node if exactly one node is selected, else None."""
@@ -126,18 +137,36 @@ class TreeScene(QGraphicsScene):
         return self._editing
 
     def begin_edit(self, node_id: str) -> bool:
-        """Put ``node_id`` into edit mode (ending any other edit). False if unknown."""
+        """Put ``node_id`` into edit mode, committing any other edit first. False if unknown."""
         item = self._nodes.get(node_id)
         if item is None:
             return False
         if self._editing is not None and self._editing != node_id:
-            self.end_edit()
+            self.commit_edit()
         self._editing = node_id
         item.begin_edit()
         return True
 
+    def commit_edit(self) -> None:
+        """Leave edit mode; emit :attr:`rename_requested` if the name was changed.
+
+        The scene does not rename anything itself: the receiver pushes the
+        rename through the controller, whose pipeline then shows the new name.
+        """
+        if self._editing is None:
+            return
+        nid = self._editing
+        item = self._nodes.get(nid)
+        if item is None:
+            self._editing = None
+            return
+        text = item.edited_text()
+        self.end_edit()
+        if text != item.label:
+            self.rename_requested.emit(nid, text)
+
     def end_edit(self) -> None:
-        """Leave edit mode (M5: the displayed text reverts; committing is M6)."""
+        """Leave edit mode without committing (cancel): the model's name is shown again."""
         if self._editing is None:
             return
         item = self._nodes.get(self._editing)

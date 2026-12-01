@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QKeySequence
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QFocusEvent, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
 
@@ -511,3 +511,398 @@ def test_many_ui_adds_end_consistent(window: MainWindow, qtbot: QtBot) -> None:
     assert_scene_matches_model(window.controller)
     for item in window.scene.node_items().values():
         assert item.transform().isIdentity()
+
+
+# --------------------------------------------------------------------- M6
+
+
+def type_text(window: MainWindow, text: str) -> None:
+    """Type ``text`` into the focused editor (QTest.keyClicks only handles ASCII)."""
+    QApplication.sendEvent(
+        window.view, QKeyEvent(QEvent.Type.KeyPress, 0, Qt.KeyboardModifier.NoModifier, text)
+    )
+
+
+def press(
+    window: MainWindow,
+    key: Qt.Key,
+    mods: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+) -> None:
+    QApplication.sendEvent(window.view, QKeyEvent(QEvent.Type.KeyPress, key, mods))
+    QApplication.sendEvent(window.view, QKeyEvent(QEvent.Type.KeyRelease, key, mods))
+
+
+def item(window: MainWindow, nid: str) -> NodeItem:
+    it = window.scene.node_item(nid)
+    assert it is not None
+    return it
+
+
+def viewport_point(window: MainWindow, nid: str) -> QPoint:
+    it = item(window, nid)
+    return window.view.mapFromScene(it.box_rect().translated(it.pos()).center())
+
+
+def assert_no_overlaps(window: MainWindow) -> None:
+    boxes = [it.box_rect().translated(it.pos()) for it in window.scene.node_items().values()]
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1 :]:
+            inter = a.intersected(b)
+            assert inter.width() <= 1e-9 or inter.height() <= 1e-9
+
+
+def committed_window(window: MainWindow) -> tuple[Controller, str]:
+    """The window's root committed as 'Root' (leaves nothing in edit mode)."""
+    root = window.controller.document.model.root_id
+    assert window.scene.editing_node_id == root
+    type_text(window, "Root")
+    press(window, Qt.Key.Key_Return)
+    assert window.scene.editing_node_id is None
+    return window.controller, root
+
+
+def test_new_document_root_starts_in_edit_mode(window: MainWindow) -> None:
+    model = window.controller.document.model
+    root = model.root_id
+    assert window.scene.editing_node_id == root
+    assert window.scene.selected_node_id() == root
+    assert item(window, root).is_editing
+    assert window.scene.focusItem() is item(window, root).text_item
+    assert window.controller.undo_stack.undo_count == 0
+
+
+def test_loaded_document_does_not_start_editing(qtbot: QtBot) -> None:
+    w = MainWindow(TreeDocument.new())
+    qtbot.addWidget(w)
+    assert w.scene.editing_node_id is None
+
+
+def test_type_and_enter_commits_through_pipeline(window: MainWindow) -> None:
+    c = window.controller
+    root = c.document.model.root_id
+    runs = c.pipeline_runs
+    type_text(window, "Abraham")
+    assert c.document.model.node(root).name == ""  # nothing committed while typing
+    press(window, Qt.Key.Key_Return)
+    assert c.document.model.node(root).name == "Abraham"
+    assert c.pipeline_runs == runs + 1
+    assert c.undo_stack.undo_count == 1 and c.undo_stack.undo_text == "Rename"
+    assert window.scene.editing_node_id is None
+    assert not item(window, root).is_editing
+    assert item(window, root).label == "Abraham"
+    assert window.scene.selected_node_id() == root  # stays selected
+    assert_scene_matches_model(c)
+
+
+def test_keypad_enter_commits(window: MainWindow) -> None:
+    root = window.controller.document.model.root_id
+    type_text(window, "K")
+    press(window, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+    assert window.controller.document.model.node(root).name == "K"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "\u0645\u062d\u0645\u062f \u0628\u0646 \u0639\u0628\u062f \u0627\u0644\u0644\u0647",
+        "\u05d0\u05d1\u05e8\u05d4\u05dd",
+        "\u5f20\u4f1f\u6587",
+        "\u0418\u0432\u0430\u043d",
+        "\u0915\u094d\u0937\u0924\u094d\u0930\u093f\u092f",
+        "e\u0301 a\u0308",
+        "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+        "Anna\u00a0Maria",  # no-break space kept verbatim
+        "  padded  ",  # no trimming
+    ],
+)
+def test_unicode_typed_name_committed_verbatim(window: MainWindow, name: str) -> None:
+    c = window.controller
+    root = c.document.model.root_id
+    type_text(window, name)
+    press(window, Qt.Key.Key_Return)
+    assert c.document.model.node(root).name == name
+    assert item(window, root).label == name
+    assert item(window, root).box_size() == NodeItem("x", name).box_size()  # re-measured
+    assert_scene_matches_model(c)
+
+
+def test_shift_enter_inserts_newline(window: MainWindow) -> None:
+    c = window.controller
+    root = c.document.model.root_id
+    one_line_h = item(window, root).box_size()[1]
+    type_text(window, "Mary")
+    press(window, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert window.scene.editing_node_id == root  # still editing
+    type_text(window, "\u05de\u05e8\u05d9\u05dd")
+    press(window, Qt.Key.Key_Return)
+    assert c.document.model.node(root).name == "Mary\n\u05de\u05e8\u05d9\u05dd"
+    assert item(window, root).box_size()[1] > one_line_h
+    assert_scene_matches_model(c)
+
+
+def test_trailing_newline_kept_verbatim(window: MainWindow) -> None:
+    root = window.controller.document.model.root_id
+    type_text(window, "a")
+    press(window, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    press(window, Qt.Key.Key_Return)
+    assert window.controller.document.model.node(root).name == "a\n"
+
+
+def test_escape_cancels(window: MainWindow) -> None:
+    c, root = committed_window(window)
+    runs, undo = c.pipeline_runs, c.undo_stack.undo_count
+    press(window, Qt.Key.Key_F2)
+    assert window.scene.editing_node_id == root
+    type_text(window, "Something else")
+    assert item(window, root).text_item.toPlainText() == "Something else"
+    press(window, Qt.Key.Key_Escape)
+    assert window.scene.editing_node_id is None
+    assert c.document.model.node(root).name == "Root"
+    assert item(window, root).text_item.toPlainText() == "Root"
+    assert c.pipeline_runs == runs and c.undo_stack.undo_count == undo
+    assert window.scene.selected_node_id() == root
+    press(window, Qt.Key.Key_Escape)  # a second Esc (not editing) clears the selection
+    assert window.scene.selected_node_id() is None
+
+
+def test_unchanged_commit_is_noop(window: MainWindow) -> None:
+    c, _root = committed_window(window)
+    runs, undo = c.pipeline_runs, c.undo_stack.undo_count
+    press(window, Qt.Key.Key_F2)
+    press(window, Qt.Key.Key_Return)
+    assert c.pipeline_runs == runs and c.undo_stack.undo_count == undo
+
+
+def test_unedited_name_never_normalized(window: MainWindow) -> None:
+    c, root = committed_window(window)
+    odd = "a\r\nb\u2029c\re\u0301"  # the editor would show these as plain line breaks
+    c.rename(root, odd)
+    undo = c.undo_stack.undo_count
+    press(window, Qt.Key.Key_F2)
+    press(window, Qt.Key.Key_Return)
+    assert c.document.model.node(root).name == odd
+    assert c.undo_stack.undo_count == undo
+
+
+@pytest.mark.parametrize(
+    ("key", "mods"),
+    [
+        (Qt.Key.Key_F2, Qt.KeyboardModifier.NoModifier),
+        (Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier),
+        (Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier),
+    ],
+)
+def test_f2_and_enter_start_editing_selected(
+    window: MainWindow, key: Qt.Key, mods: Qt.KeyboardModifier
+) -> None:
+    c, root = committed_window(window)
+    press(window, key, mods)
+    assert window.scene.editing_node_id == root
+    assert item(window, root).text_item.textCursor().selectedText() == "Root"
+    type_text(window, "New")
+    press(window, Qt.Key.Key_Return)
+    assert c.document.model.node(root).name == "New"
+
+
+def test_f2_without_selection_does_nothing(window: MainWindow) -> None:
+    committed_window(window)
+    window.scene.clearSelection()
+    press(window, Qt.Key.Key_F2)
+    press(window, Qt.Key.Key_Return)
+    assert window.scene.editing_node_id is None
+
+
+def test_edit_button_then_commit(window: MainWindow, qtbot: QtBot) -> None:
+    c, root = committed_window(window)
+    child = AddChildCommand(root, "Ann")
+    c.push(child)
+    view = window.view
+    qtbot.mouseMove(view.viewport(), QPoint(1, 1))
+    qtbot.mouseMove(view.viewport(), viewport_point(window, child.node_id))
+    overlay = item(window, child.node_id).overlay
+    assert overlay is not None
+    qtbot.mouseClick(
+        view.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=button_vp_rect(window, overlay.edit_button).center().toPoint(),
+    )
+    assert window.scene.editing_node_id == child.node_id
+    type_text(window, "Anna")
+    press(window, Qt.Key.Key_Return)
+    assert c.document.model.node(child.node_id).name == "Anna"
+
+
+def test_click_empty_space_commits(window: MainWindow, qtbot: QtBot) -> None:
+    c = window.controller
+    root = c.document.model.root_id
+    type_text(window, "Isaac")
+    qtbot.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(3, 3))
+    assert window.scene.editing_node_id is None
+    assert not item(window, root).is_editing
+    assert c.document.model.node(root).name == "Isaac"
+    assert c.undo_stack.undo_count == 1
+
+
+def test_click_other_node_commits_and_selects_it(window: MainWindow, qtbot: QtBot) -> None:
+    c, root = committed_window(window)
+    other = AddChildCommand(root, "Other")
+    c.push(other)
+    window.edit_node(root)
+    type_text(window, "Changed")
+    qtbot.mouseClick(
+        window.view.viewport(), Qt.MouseButton.LeftButton, pos=viewport_point(window, other.node_id)
+    )
+    assert c.document.model.node(root).name == "Changed"
+    assert window.scene.editing_node_id is None
+    assert window.scene.selected_node_id() == other.node_id
+
+
+def test_tab_while_editing_commits_then_adds_child(window: MainWindow) -> None:
+    c = window.controller
+    model = c.document.model
+    root = model.root_id
+    type_text(window, "Adam")
+    press(window, Qt.Key.Key_Tab)
+    assert model.node(root).name == "Adam"
+    (child,) = model.children_of(root)
+    assert window.scene.editing_node_id == child
+    type_text(window, "Seth")
+    press(window, Qt.Key.Key_Tab)
+    assert model.node(child).name == "Seth"
+    (grandchild,) = model.children_of(child)
+    type_text(window, "Enosh")
+    press(window, Qt.Key.Key_Return)
+    assert model.node(grandchild).name == "Enosh"
+    # rename root, add, rename child, add, rename grandchild: in that order
+    assert c.undo_stack.undo_count == 5
+    assert c.undo_stack.undo()
+    assert model.node(grandchild).name == ""
+
+
+def test_add_child_button_while_editing_commits_first(window: MainWindow, qtbot: QtBot) -> None:
+    model = window.controller.document.model
+    root = model.root_id
+    type_text(window, "Noah")
+    new_id = click_add_child(window, qtbot, root)
+    assert model.node(root).name == "Noah"
+    assert window.scene.editing_node_id == new_id
+
+
+def test_editing_another_node_commits_first(window: MainWindow) -> None:
+    c, root = committed_window(window)
+    a = AddChildCommand(root, "a")
+    c.push(a)
+    window.edit_node(a.node_id)
+    type_text(window, "A1")
+    window.edit_node(root)
+    assert c.document.model.node(a.node_id).name == "A1"
+    assert window.scene.editing_node_id == root
+
+
+def test_window_deactivation_does_not_commit(window: MainWindow) -> None:
+    root = window.controller.document.model.root_id
+    type_text(window, "Half")
+    text_item = item(window, root).text_item
+    window.scene.sendEvent(
+        text_item, QFocusEvent(QEvent.Type.FocusOut, Qt.FocusReason.ActiveWindowFocusReason)
+    )
+    assert window.scene.editing_node_id == root
+    assert window.controller.document.model.node(root).name == ""
+    window.scene.sendEvent(
+        text_item, QFocusEvent(QEvent.Type.FocusOut, Qt.FocusReason.MouseFocusReason)
+    )
+    assert window.controller.document.model.node(root).name == "Half"
+
+
+def test_rename_relayouts_without_overlap(window: MainWindow) -> None:
+    c, root = committed_window(window)
+    kids = []
+    for name in ("a", "b", "c"):
+        cmd = AddChildCommand(root, name)
+        c.push(cmd)
+        kids.append(cmd.node_id)
+    x_c = item(window, kids[2]).pos().x()
+    window.edit_node(kids[0])
+    type_text(window, "A very long name that needs a much wider box than before")
+    press(window, Qt.Key.Key_Return)
+    assert item(window, kids[2]).pos().x() > x_c
+    assert item(window, kids[0]).box_size()[0] > c.config.min_box_w
+    assert_no_overlaps(window)
+    assert_scene_matches_model(c)
+
+
+def test_undo_redo_rename(window: MainWindow) -> None:
+    c, root = committed_window(window)
+    small = item(window, root).box_size()
+    press(window, Qt.Key.Key_F2)
+    type_text(window, "\u0645" * 80)
+    press(window, Qt.Key.Key_Return)
+    big = item(window, root).box_size()
+    assert big != small
+    assert c.undo_stack.undo()
+    assert c.document.model.node(root).name == "Root"
+    assert item(window, root).box_size() == small
+    assert c.undo_stack.redo()
+    assert c.document.model.node(root).name == "\u0645" * 80
+    assert item(window, root).box_size() == big
+    assert_scene_matches_model(c)
+
+
+def test_read_only_never_edits(qtbot: QtBot) -> None:
+    doc = TreeDocument.new()
+    doc.read_only = True
+    w = MainWindow(doc)
+    qtbot.addWidget(w)
+    w.show()
+    qtbot.waitExposed(w)
+    root = doc.model.root_id
+    w.scene.select_node(root)
+    w.view.setFocus()
+    for key in (Qt.Key.Key_F2, Qt.Key.Key_Return):
+        press(w, key)
+    w.edit_node(root)
+    assert w.scene.editing_node_id is None
+    assert not w.rename_node(root, "x")
+    assert doc.model.node(root).name == ""
+
+
+def test_committed_name_persists_through_codec(window: MainWindow) -> None:
+    from gentree.core.codec import decode_document, encode_document
+
+    lines = ["\u05d0\u05d1", "\u5f20 e\u0301 \U0001f469\u200d\U0001f467", ""]
+    name = "\n".join(lines)
+    root = window.controller.document.model.root_id
+    for i, line in enumerate(lines):
+        if i:
+            press(window, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        if line:
+            type_text(window, line)
+    press(window, Qt.Key.Key_Return)
+    assert window.controller.document.model.node(root).name == name
+    loaded = decode_document(encode_document(window.controller.document))
+    assert loaded.model.node(root).name == name
+
+
+def test_unencodable_name_rejected(window: MainWindow) -> None:
+    from gentree.core.schema import TreeEncodeError
+
+    c = window.controller
+    root = c.document.model.root_id
+    runs = c.pipeline_runs
+    with pytest.raises(TreeEncodeError):
+        c.rename(root, "bad\ud800")
+    assert not window.rename_node(root, "bad\udfff")
+    assert "Name not changed" in window.statusBar().currentMessage()
+    assert c.document.model.node(root).name == ""
+    assert c.pipeline_runs == runs and c.undo_stack.undo_count == 0
+
+
+def test_controller_rename_noop_and_read_only(controller: Controller) -> None:
+    root = controller.document.model.root_id
+    runs = controller.pipeline_runs
+    assert not controller.rename(root, "")
+    assert controller.pipeline_runs == runs
+    assert controller.rename(root, "x")
+    controller.document.read_only = True
+    assert not controller.rename(root, "y")
+    assert controller.document.model.node(root).name == "x"

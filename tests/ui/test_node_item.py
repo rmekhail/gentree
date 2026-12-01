@@ -1,4 +1,4 @@
-"""Tests for NodeItem, EdgeItem, TreeScene and TreeView (M4, M5), offscreen."""
+"""Tests for NodeItem, EdgeItem, TreeScene and TreeView (M4 to M6), offscreen."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from gentree.core.model import Node, TreeModel, new_node_id
 from gentree.core.schema import ViewState
 from gentree.ui import theme
 from gentree.ui.edge_item import EdgeItem
-from gentree.ui.node_item import HOVER_HIDE_DELAY_MS, NodeItem, OverlayButton
+from gentree.ui.node_item import HOVER_HIDE_DELAY_MS, NodeItem, OverlayButton, editor_text
 from gentree.ui.tree_scene import MOVE_ANIMATION_MS, TreeScene
 from gentree.ui.tree_view import MAX_ZOOM, MIN_ZOOM, TreeView, clamp_zoom
 
@@ -570,6 +570,12 @@ class _Host:
     def request_edit(self, node_id: str) -> None:
         self.calls.append(("edit", node_id))
 
+    def request_commit(self, node_id: str) -> None:
+        self.calls.append(("commit", node_id))
+
+    def request_cancel(self, node_id: str) -> None:
+        self.calls.append(("cancel", node_id))
+
 
 def test_buttons_forward_to_host(app: QApplication) -> None:
     host = _Host()
@@ -813,3 +819,87 @@ def test_content_rect_uses_final_geometry(app: QApplication) -> None:
     scene.finish_animation()
     assert not scene.is_animating()
     assert scene.content_rect() == scene.itemsBoundingRect()
+
+
+# ------------------------------------------------------------- M6: in-place edit
+def _key(item: NodeItem, key: Qt.Key, mods: Qt.KeyboardModifier, text: str = "") -> None:
+    event = QKeyEvent(QEvent.Type.KeyPress, key, mods, text)
+    item.text_item.keyPressEvent(event)
+
+
+def test_editor_text_keeps_characters_verbatim(app: QApplication) -> None:
+    item = NodeItem("n", "")
+    for name in ["a\nb", "a\u00a0b", "a\u2028b", "x\n", "e\u0301", ""]:
+        item.text_item.setPlainText(name)
+        assert editor_text(item.text_item.document()) == name
+
+
+def test_edited_text_is_label_when_unchanged(app: QApplication) -> None:
+    odd = "a\r\nb\u2029c"
+    item = NodeItem("n", odd)
+    item.begin_edit()
+    assert item.edited_text() == odd  # not the editor's "a\nb\nc"
+    item.text_item.setPlainText("new")
+    assert item.edited_text() == "new"
+
+
+def test_editor_keys_report_to_host(app: QApplication) -> None:
+    host = _Host()
+    item = NodeItem("n", "Ann", host=host)
+    _key(item, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+    assert host.calls == []  # not editing: keys are ignored
+    item.begin_edit()
+    _key(item, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+    _key(item, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+    _key(item, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+    assert host.calls == [("commit", "n"), ("commit", "n"), ("cancel", "n")]
+
+
+def test_shift_enter_inserts_newline_in_editor(app: QApplication) -> None:
+    host = _Host()
+    item = NodeItem("n", "", host=host)
+    item.begin_edit()
+    _key(item, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier, "a")
+    _key(item, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    _key(item, Qt.Key.Key_B, Qt.KeyboardModifier.NoModifier, "b")
+    assert item.edited_text() == "a\nb"
+    assert host.calls == []
+
+
+def test_scene_commit_emits_rename_only_when_changed(view: TreeView, qtbot: QtBot) -> None:
+    scene = view.tree_scene
+    nid = next(iter(scene.node_items()))
+    item = scene.node_item(nid)
+    assert item is not None
+    renames: list[tuple[str, str]] = []
+    scene.rename_requested.connect(lambda i, t: renames.append((i, t)))
+    scene.begin_edit(nid)
+    scene.commit_edit()
+    assert renames == [] and scene.editing_node_id is None
+    scene.begin_edit(nid)
+    item.text_item.setPlainText("\u05e9\u05e8\u05d4")
+    scene.request_commit("someone-else")  # ignored: not the editing node
+    assert scene.editing_node_id == nid
+    scene.request_commit(nid)
+    assert renames == [(nid, "\u05e9\u05e8\u05d4")]
+    assert scene.editing_node_id is None
+    # the scene never renames by itself: the label still shows the old name
+    assert item.text_item.toPlainText() == item.label
+
+
+def test_scene_cancel_and_begin_other_commits(view: TreeView) -> None:
+    scene = view.tree_scene
+    a, b = list(scene.node_items())[:2]
+    renames: list[tuple[str, str]] = []
+    scene.rename_requested.connect(lambda i, t: renames.append((i, t)))
+    item_a = scene.node_item(a)
+    assert item_a is not None
+    scene.begin_edit(a)
+    item_a.text_item.setPlainText("typed")
+    scene.request_cancel(a)
+    assert renames == [] and scene.editing_node_id is None
+    scene.begin_edit(a)
+    item_a.text_item.setPlainText("typed")
+    scene.begin_edit(b)
+    assert renames == [(a, "typed")]
+    assert scene.editing_node_id == b

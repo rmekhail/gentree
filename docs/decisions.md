@@ -232,3 +232,41 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   application quit behind. Calling the real `app.main()` inside a test, then closing its
   window and calling `quit()`, makes every later `QEventLoop.exec` (`qtbot.wait`) return at
   once, which silently stops timers and animations in all later tests.
+
+## M6: In-place edit
+- **Starting an edit:** the **Edit** button, or F2/Enter/keypad Enter with exactly one node
+  selected and nothing being edited (`TreeView.edit_key` -> `MainWindow.edit_selection`).
+  Editing always selects the node and focuses its label with all text selected. A window
+  created without a document (a new document) puts its empty root into edit mode
+  (selected) right away. A window given a document (loaded) does not. Read-only documents
+  never enter edit mode (`MainWindow.edit_node` refuses).
+- **Editor:** the label is a `NameEditor` (a `QGraphicsTextItem` subclass). In edit mode:
+  Enter or keypad Enter (without Shift) commits, Shift+Enter inserts `"\n"`, Esc cancels.
+  The box is not resized while typing. Text wraps at the box's inner width and may grow
+  past the box until the commit re-measures it.
+- **Focus loss commits:** clicking empty space, another node or a button, starting another
+  edit, and Add Child (button or Tab) all commit the current edit first. Tab therefore
+  commits the edited name, then adds a child under that node, two undo entries in that
+  order. Losing focus because the window was deactivated (`ActiveWindowFocusReason`) or a
+  popup opened (`PopupFocusReason`) does not commit; the edit continues when focus comes
+  back.
+- **Commit path:** `TreeScene.commit_edit()` reads the edited text, leaves edit mode and, if
+  the text differs from the label, emits `rename_requested(id, text)`. `MainWindow.rename_node`
+  calls `Controller.rename(id, text)`, which pushes a `RenameCommand`, so the normal pipeline
+  re-measures, relayouts and (from M7) saves. An unchanged name is a no-op: no pipeline run
+  and no undo entry. Undo/redo of a rename restore name, box size and layout.
+- **Verbatim names:** no trimming and no normalization. A trailing newline from
+  Shift+Enter is kept. The editor text is read with `QTextDocument.toRawText()`, with only
+  the paragraph separator (U+2029) mapped to `"\n"`. No-break spaces and U+2028 survive,
+  which `toPlainText` would not guarantee. If the user did not change the editor text, the
+  model's original name is kept exactly, so committing an untouched `"a\r\nb"` or a name
+  containing U+2029 does not rewrite it. Only edited names take the editor's form, where a
+  line break is `"\n"`.
+- **Unencodable names:** `Controller.rename` first calls the new
+  `schema.check_encodable(name)`. A name that could not be saved (lone surrogates) raises
+  `TreeEncodeError` before any command runs. `MainWindow.rename_node` catches it, leaves the
+  model unchanged and shows "Name not changed: ..." in the status bar for 8 s. The edit has
+  already ended and the display shows the old name again. In practice Qt drops lone
+  surrogates from typed text, so this is a safety net for programmatic input.
+- **Persistence:** autosave is M7. Tests check that a committed name survives
+  `encode_document`/`decode_document` exactly.

@@ -6,17 +6,19 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QMainWindow, QWidget
 
 from gentree.controller import Controller
-from gentree.core.schema import TreeDocument
+from gentree.core.schema import TreeDocument, TreeEncodeError
 from gentree.ui import theme
 from gentree.ui.tree_scene import TreeScene
 from gentree.ui.tree_view import TreeView
+
+NAME_ERROR_MESSAGE_MS = 8000
 
 
 class MainWindow(QMainWindow):
     """Top-level window showing one document.
 
-    With no ``document`` a new one (a single empty root) is created. A new
-    document is centred on its content; a loaded one restores its saved view.
+    With no ``document`` a new one (a single empty root) is created, centred
+    and with its root in edit mode; a loaded one restores its saved view.
     """
 
     def __init__(self, document: TreeDocument | None = None, parent: QWidget | None = None) -> None:
@@ -40,15 +42,26 @@ class MainWindow(QMainWindow):
 
         self.scene.add_child_requested.connect(self.add_child)
         self.scene.edit_requested.connect(self.edit_node)
+        self.scene.rename_requested.connect(self.rename_node)
         self.view.add_child_key.connect(self.add_child_to_selection)
+        self.view.edit_key.connect(self.edit_selection)
 
         # The view's resize anchor is the viewport centre, so the initial centre
         # survives the window being laid out and shown.
         self._apply_initial_view()
+        if document is None:
+            # A new document starts with its (empty) root in edit mode.
+            self.edit_node(self.controller.document.model.root_id)
 
     # --------------------------------------------------------------- actions
     def add_child(self, parent_id: str) -> str | None:
-        """Add an empty child under ``parent_id``, select it, scroll to it, edit it."""
+        """Add an empty child under ``parent_id``, select it, scroll to it, edit it.
+
+        A name being edited is committed first.
+        """
+        if self.controller.document.read_only:
+            return None
+        self.scene.commit_edit()
         new_id = self.controller.add_child(parent_id)
         if new_id is None:
             return None
@@ -65,12 +78,26 @@ class MainWindow(QMainWindow):
         return self.add_child(selected)
 
     def edit_node(self, node_id: str) -> None:
-        """Select ``node_id`` and put it into edit mode (M5 hook; commit/cancel is M6)."""
+        """Select ``node_id`` and put it into edit mode (never for read-only documents)."""
         if self.controller.document.read_only:
             return
         self.scene.select_node(node_id)
         self.view.setFocus()
         self.scene.begin_edit(node_id)
+
+    def edit_selection(self) -> None:
+        """F2/Enter: edit the single selected node (nothing if none is selected)."""
+        selected = self.scene.selected_node_id()
+        if selected is not None:
+            self.edit_node(selected)
+
+    def rename_node(self, node_id: str, name: str) -> bool:
+        """Commit an edited name through the controller (re-measure, relayout)."""
+        try:
+            return self.controller.rename(node_id, name)
+        except TreeEncodeError as exc:
+            self.statusBar().showMessage(f"Name not changed: {exc}", NAME_ERROR_MESSAGE_MS)
+            return False
 
     def _apply_initial_view(self) -> None:
         if self._restore_view:

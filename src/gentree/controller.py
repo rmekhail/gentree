@@ -22,10 +22,10 @@ from __future__ import annotations
 import logging
 
 from gentree.core import layout
-from gentree.core.commands import AddChildCommand, Command, UndoStack
+from gentree.core.commands import AddChildCommand, Command, RenameCommand, UndoStack
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Position
 from gentree.core.model import TreeChange
-from gentree.core.schema import TreeDocument
+from gentree.core.schema import TreeDocument, check_encodable
 from gentree.ui.tree_scene import TreeScene
 
 __all__ = ["Controller"]
@@ -86,6 +86,17 @@ class Controller:
         with self._scene.animate_moves():
             ok = self.push(command)
         return command.node_id if ok else None
+
+    def rename(self, node_id: str, name: str) -> bool:
+        """User action *Rename*: set ``node_id``'s name to ``name`` verbatim.
+
+        Returns False if nothing changed (same name: no pipeline run, no undo
+        entry) or the document is read-only. Raises
+        :class:`~gentree.core.schema.TreeEncodeError` without touching the model
+        if ``name`` could not be saved (lone surrogates).
+        """
+        check_encodable(name)
+        return self.push(RenameCommand(node_id, name))
 
     def set_document(self, document: TreeDocument) -> None:
         """Replace the current document (fresh undo history) and redraw it."""

@@ -2,8 +2,10 @@
 Space+left drag) and Fit (Ctrl+0, wired by the main window).
 
 Keyboard: Tab emits :attr:`TreeView.add_child_key` (the main window adds a
-child to the selected node); Esc clears the selection when no box is being
-edited. The view only changes the viewport; it never touches the model.
+child to the selected node); when no box is being edited, F2 or Enter emits
+:attr:`TreeView.edit_key` (edit the selected node) and Esc clears the
+selection. While a box is edited those keys go to its editor. The view only
+changes the viewport; it never touches the model.
 """
 
 from __future__ import annotations
@@ -48,6 +50,9 @@ class TreeView(QGraphicsView):
 
     add_child_key = Signal()
     """Tab was pressed (add a child to the selected node)."""
+
+    edit_key = Signal()
+    """F2 or Enter was pressed while nothing is edited (edit the selected node)."""
 
     def __init__(self, scene: TreeScene, parent: QWidget | None = None) -> None:
         super().__init__(scene, parent)
@@ -158,14 +163,17 @@ class TreeView(QGraphicsView):
         return self._pan_anchor is not None
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        if (
-            event.key() == Qt.Key.Key_Escape
-            and self._tree_scene.editing_node_id is None
-            and event.modifiers() == Qt.KeyboardModifier.NoModifier
-        ):
-            self._tree_scene.clearSelection()
-            event.accept()
-            return
+        plain = not (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+        if self._tree_scene.editing_node_id is None and plain:
+            key = event.key()
+            if key == Qt.Key.Key_Escape:
+                self._tree_scene.clearSelection()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                event.accept()
+                self.edit_key.emit()
+                return
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space_down = True
             if self._pan_anchor is None:
