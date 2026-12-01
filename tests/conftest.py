@@ -23,6 +23,14 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Keep QStandardPaths (the untitled autosave location) away from real user data."""
+    from PySide6.QtCore import QStandardPaths
+
+    QStandardPaths.setTestModeEnabled(True)
+
+
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
 

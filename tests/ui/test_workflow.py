@@ -6,6 +6,7 @@ import os
 import random
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,14 @@ from pytestqt.qtbot import QtBot
 from gentree.controller import Controller
 from gentree.core.commands import AddChildCommand, RenameCommand
 from gentree.core.layout import clamp_size, compute
-from gentree.core.schema import TreeDocument, ViewState
+from gentree.core.persistence import (
+    AutosaveService,
+    SaveEvent,
+    SaveState,
+    backup_path,
+    read_document,
+)
+from gentree.core.schema import FileDict, TreeDocument, ViewState, load_document
 from gentree.ui.main_window import MainWindow
 from gentree.ui.node_item import NodeItem, OverlayButton
 from gentree.ui.tree_scene import TreeScene
@@ -979,3 +987,216 @@ def test_controller_rename_noop_and_read_only(controller: Controller) -> None:
     controller.document.read_only = True
     assert not controller.rename(root, "y")
     assert controller.document.model.node(root).name == "x"
+
+
+# --------------------------------------------------------------------- M7
+
+
+@pytest.fixture
+def saving_window(qtbot: QtBot, tmp_path: Path) -> Iterator[MainWindow]:
+    w = MainWindow(autosave_path=tmp_path / "doc.gtree")
+    qtbot.addWidget(w)
+    w.resize(900, 600)
+    w.show()
+    qtbot.waitExposed(w)
+    w.activateWindow()
+    yield w
+    w.finish()
+
+
+def service_of(window: MainWindow) -> AutosaveService:
+    service = window.controller.autosave
+    assert service is not None
+    return service
+
+
+def saved_doc(window: MainWindow) -> TreeDocument:
+    service = service_of(window)
+    assert service.flush(5)
+    return read_document(service.path)
+
+
+def structure(doc: TreeDocument) -> list[tuple[str, str, str | None, tuple[str, ...]]]:
+    m = doc.model
+    return [(n, m.node(n).name, m.parent_of(n), m.children_of(n)) for n in m.iter_preorder()]
+
+
+def test_window_without_path_does_not_autosave(window: MainWindow) -> None:
+    assert window.controller.autosave is None
+    assert window.save_status.text() == "Autosave off"
+
+
+def test_opening_does_not_save(saving_window: MainWindow) -> None:
+    service = service_of(saving_window)
+    assert service.flush(5)
+    assert not service.path.exists()
+
+
+def test_every_action_yields_a_valid_file(saving_window: MainWindow) -> None:
+    w = saving_window
+    model = w.controller.document.model
+    type_text(w, "Adam אדם")
+    press(w, Qt.Key.Key_Return)
+    assert structure(saved_doc(w)) == structure(w.controller.document)
+    press(w, Qt.Key.Key_Tab)  # add child (empty name)
+    assert structure(saved_doc(w)) == structure(w.controller.document)
+    type_text(w, "张\U0001f469‍\U0001f467")
+    press(w, Qt.Key.Key_Tab)  # commit + add grandchild: two actions
+    assert structure(saved_doc(w)) == structure(w.controller.document)
+    press(w, Qt.Key.Key_Escape)
+    for _ in range(3):
+        assert w.controller.undo_stack.undo()
+        assert structure(saved_doc(w)) == structure(w.controller.document)
+    assert w.controller.undo_stack.redo()
+    assert structure(saved_doc(w)) == structure(w.controller.document)
+    assert len(model) == 2
+
+
+def test_snapshot_reaches_autosave_once_per_action_after_sync(
+    saving_window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = saving_window
+    c = w.controller
+    calls: list[object] = []
+    scene = c.scene
+    orig_sync = scene.sync
+    service = service_of(w)
+    orig_request = service.request_save
+
+    def sync(model, pos):  # type: ignore[no-untyped-def]
+        calls.append("sync")
+        return orig_sync(model, pos)
+
+    def request_save(snap: FileDict) -> None:
+        calls.append(snap)
+        orig_request(snap)
+
+    monkeypatch.setattr(scene, "sync", sync)
+    monkeypatch.setattr(service, "request_save", request_save)
+    root = c.document.model.root_id
+    c.document.modified = "2000-01-01T00:00:00+00:00"
+    w.view.set_zoom(2.0)
+    for action in (
+        lambda: c.push(AddChildCommand(root, "a")),
+        lambda: c.rename(root, "Ŕ"),
+        lambda: c.undo_stack.undo(),
+        lambda: c.undo_stack.redo(),
+    ):
+        calls.clear()
+        assert action()
+        assert len(calls) == 2 and calls[0] == "sync"
+        snap = calls[1]
+        assert isinstance(snap, dict)
+        loaded = load_document(snap)  # a real, valid snapshot of the current state
+        assert structure(loaded) == structure(c.document)
+        assert snap["modified"] != "2000-01-01T00:00:00+00:00"
+        assert snap["view"]["zoom"] == pytest.approx(2.0)
+    calls.clear()
+    assert not c.rename(root, "Ŕ")  # no-op: no save
+    assert calls == []
+
+
+def test_status_indicator_saving_saved_failed(
+    saving_window: MainWindow, qtbot: QtBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gentree.core import persistence
+
+    w = saving_window
+    c = w.controller
+    root = c.document.model.root_id
+    c.push(AddChildCommand(root, "a"))
+    qtbot.waitUntil(lambda: w.save_status.text() == "Saved", timeout=5000)
+    assert w.save_status.toolTip() == str(service_of(w).path)
+
+    def broken(path: Path, data: bytes) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(persistence, "atomic_write", broken)
+    service_of(w)._sleep = lambda _s: None  # type: ignore[attr-defined]
+    c.push(AddChildCommand(root, "b"))
+    qtbot.waitUntil(lambda: w.save_status.text() == "Save failed", timeout=5000)
+    assert "disk full" in w.save_status.toolTip()
+    # A later attempt that is still running keeps the failure visible...
+    w._on_save_event(SaveEvent(SaveState.SAVING, service_of(w).path))
+    assert w.save_status.text() == "Save failed"
+    assert c.last_error is None  # the pipeline itself was fine
+    # ...until a save succeeds.
+    monkeypatch.undo()
+    c.push(AddChildCommand(root, "c"))
+    qtbot.waitUntil(lambda: w.save_status.text() == "Saved", timeout=5000)
+    assert len(saved_doc(w).model) == 4
+
+
+def test_status_shows_saving(saving_window: MainWindow) -> None:
+    saving_window._on_save_event(SaveEvent(SaveState.SAVING, Path("x")))
+    assert saving_window.save_status.text() == "Saving…"
+
+
+def test_unencodable_snapshot_reported_as_failed_save(
+    saving_window: MainWindow, qtbot: QtBot
+) -> None:
+    w = saving_window
+    c = w.controller
+    root = c.document.model.root_id
+    # programmatic only: the UI path rejects such names before committing (M6)
+    assert c.push(RenameCommand(root, "bad\ud800"))
+    qtbot.waitUntil(lambda: w.save_status.text() == "Save failed", timeout=5000)
+    assert c.last_error is None
+    assert c.push(RenameCommand(root, "good"))
+    qtbot.waitUntil(lambda: w.save_status.text() == "Saved", timeout=5000)
+    assert saved_doc(w).model.root.name == "good"
+
+
+def test_close_commits_edit_then_flushes(saving_window: MainWindow) -> None:
+    w = saving_window
+    order: list[str] = []
+    orig_commit, orig_shutdown = w.scene.commit_edit, w.controller.shutdown
+
+    def commit() -> None:
+        order.append("commit")
+        orig_commit()
+
+    def shutdown(timeout: float = 5.0) -> bool:
+        order.append(f"flush {timeout}")
+        return orig_shutdown(timeout)
+
+    w.scene.commit_edit = commit  # type: ignore[method-assign]
+    w.controller.shutdown = shutdown  # type: ignore[method-assign]
+    type_text(w, "Typed before close ש")
+    w.close()
+    assert order == ["commit", "flush 5.0"]
+    path = service_of(w).path
+    assert read_document(path).model.root.name == "Typed before close ש"
+    w.close()  # closing again is harmless
+    assert order == ["commit", "flush 5.0"]
+
+
+def test_read_only_document_is_never_autosaved(qtbot: QtBot, tmp_path: Path) -> None:
+    doc = TreeDocument.new()
+    doc.read_only = True
+    w = MainWindow(doc, autosave_path=tmp_path / "ro.gtree")
+    qtbot.addWidget(w)
+    assert w.controller.autosave is None
+    w.close()
+    assert not (tmp_path / "ro.gtree").exists()
+
+
+def test_untitled_path_and_reopen(qtbot: QtBot, tmp_path: Path) -> None:
+    from PySide6.QtCore import QStandardPaths
+
+    from gentree.app import load_untitled, untitled_path
+
+    assert QStandardPaths.isTestModeEnabled()
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    assert untitled_path() == Path(base) / "untitled.gtree"
+    path = tmp_path / "untitled.gtree"
+    assert load_untitled(path) is None
+    path.write_bytes(b"garbage")
+    assert load_untitled(path) is None
+    w = MainWindow(autosave_path=path)
+    qtbot.addWidget(w)
+    type_text(w, "Kept")
+    w.close()
+    doc = load_untitled(path)
+    assert doc is not None and doc.model.root.name == "Kept"
+    assert backup_path(path).read_bytes() == b"garbage"  # pre-session file kept once

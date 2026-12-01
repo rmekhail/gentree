@@ -1,17 +1,39 @@
-"""Main application window: hosts the tree view and the view actions."""
+"""Main application window: hosts the tree view, the view actions and the
+autosave status indicator."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
-from PySide6.QtWidgets import QMainWindow, QWidget
+from PySide6.QtWidgets import QLabel, QMainWindow, QWidget
 
 from gentree.controller import Controller
+from gentree.core.persistence import FLUSH_TIMEOUT_S, AutosaveService, SaveEvent, SaveState
 from gentree.core.schema import TreeDocument, TreeEncodeError
 from gentree.ui import theme
 from gentree.ui.tree_scene import TreeScene
 from gentree.ui.tree_view import TreeView
 
 NAME_ERROR_MESSAGE_MS = 8000
+STATUS_SAVING = "Saving\u2026"
+STATUS_SAVED = "Saved"
+STATUS_FAILED = "Save failed"
+STATUS_NOT_SAVED = "Autosave off"
+
+
+class SaveStatusBridge(QObject):
+    """Carries autosave events from the worker thread to the UI thread.
+
+    A signal emitted on the worker thread reaches slots of objects living in
+    the UI thread through a queued connection.
+    """
+
+    received = Signal(object)
+
+    def post(self, event: SaveEvent) -> None:
+        self.received.emit(event)
 
 
 class MainWindow(QMainWindow):
@@ -19,9 +41,16 @@ class MainWindow(QMainWindow):
 
     With no ``document`` a new one (a single empty root) is created, centred
     and with its root in edit mode; a loaded one restores its saved view.
+    With an ``autosave_path`` (and a writable document) every action is
+    autosaved there; the status bar shows the save state.
     """
 
-    def __init__(self, document: TreeDocument | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        document: TreeDocument | None = None,
+        parent: QWidget | None = None,
+        autosave_path: Path | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(theme.WINDOW_TITLE)
         self.resize(theme.DEFAULT_WINDOW_WIDTH, theme.DEFAULT_WINDOW_HEIGHT)
@@ -31,7 +60,19 @@ class MainWindow(QMainWindow):
         self.scene = TreeScene(parent=self)
         self.view = TreeView(self.scene, self)
         self.setCentralWidget(self.view)
-        self.controller = Controller(doc, self.scene)
+        self.save_status = QLabel(STATUS_NOT_SAVED, self)
+        self.statusBar().addPermanentWidget(self.save_status)
+        self._save_failed = False
+        self._finished = False
+        self._status_bridge = SaveStatusBridge(self)
+        self._status_bridge.received.connect(self._on_save_event)
+        autosave: AutosaveService | None = None
+        if autosave_path is not None and not doc.read_only:
+            autosave = AutosaveService(autosave_path, on_status=self._status_bridge.post)
+            self.save_status.setText("")
+        self.controller = Controller(
+            doc, self.scene, autosave=autosave, view_state=self.view.view_state
+        )
 
         view_menu = self.menuBar().addMenu("&View")
         self.fit_action = QAction("&Fit to Window", self)
@@ -99,9 +140,32 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Name not changed: {exc}", NAME_ERROR_MESSAGE_MS)
             return False
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
-        # Closing is the last focus loss: commit an open edit so typed text is kept.
+    # ------------------------------------------------------------- autosave
+    def _on_save_event(self, event: SaveEvent) -> None:
+        if event.state == SaveState.SAVED:
+            self._save_failed = False
+            self.save_status.setText(STATUS_SAVED)
+            self.save_status.setToolTip(str(event.path))
+        elif event.state == SaveState.FAILED:
+            self._save_failed = True
+            self.save_status.setText(STATUS_FAILED)
+            self.save_status.setToolTip(event.error or "")
+        elif not self._save_failed:
+            # A failure stays visible until a later save succeeds.
+            self.save_status.setText(STATUS_SAVING)
+
+    def finish(self, timeout: float = FLUSH_TIMEOUT_S) -> bool:
+        """Commit an open edit, then flush autosave (at most ``timeout`` s). Idempotent."""
+        if self._finished:
+            return True
+        self._finished = True
+        # Order matters: the commit's save request must be part of the flush.
         self.scene.commit_edit()
+        return self.controller.shutdown(timeout)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
+        # Closing is the last focus loss: commit an open edit, then flush to disk.
+        self.finish()
         super().closeEvent(event)
 
     def _apply_initial_view(self) -> None:

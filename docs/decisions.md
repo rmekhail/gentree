@@ -279,3 +279,50 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   surrogates from typed text, so this is a safety net for programmatic input.
 - **Persistence:** autosave is M7. Tests check that a committed name survives
   `encode_document`/`decode_document` exactly.
+
+## M7: Autosave
+- **No Qt in the service:** `core/persistence.py` uses one plain `threading.Thread` per
+  `AutosaveService`, coordinated by a `threading.Condition`. It reports status through an
+  `on_status(SaveEvent)` callback on the worker thread. The Qt side lives in `ui/`:
+  `MainWindow` passes `SaveStatusBridge.post`, which emits a Qt signal, so the status label
+  is updated on the UI thread through a queued connection.
+- **Pipeline:** `Controller._request_save` is still the only place a save is requested. On
+  the UI thread it sets `document.modified = utc_now_iso()`, copies the current viewport
+  into `document.view` (`view_state` provider, so the saved view is the view at the last
+  action; panning or zooming alone does not save), takes `dump_document(...)` and calls
+  `AutosaveService.request_save(snapshot)`. If the snapshot cannot be encoded
+  (`TreeEncodeError`, only possible for programmatic names, see M6), the service reports a
+  failed save; nothing is raised into the pipeline. A `Controller` without a service (tests,
+  `MainWindow()` without `autosave_path`) never saves. Opening a document does not save.
+- **Worker:** latest-wins. Only the newest pending snapshot is kept, and a request arriving
+  while a write is in progress is written next. Encoding happens on the worker. I/O errors
+  (`OSError`) are retried 3 times after the first attempt (4 attempts in all), with
+  backoff of 0.2, 0.4 and 0.8 s. A newer snapshot arriving during the backoff supersedes the
+  failing one. Encode errors and unexpected exceptions are not retried: they are reported
+  as `FAILED` and the worker keeps running.
+- **Atomic write:** write `<file>.tmp`, flush and fsync it, `os.replace` it over the target,
+  then fsync the directory. The directory fsync is skipped silently where the OS or file
+  system does not support it, which includes Windows. Missing parent directories are
+  created on the first write.
+- **Backup:** once per session (per `AutosaveService`), just before the first overwrite,
+  the existing file is copied atomically to `<file>.bak`. A file that does not exist yet
+  produces no `.bak`.
+- **Exit:** `MainWindow.finish()` runs from `closeEvent` (and again after `app.exec()`
+  returns, as a safety net). It commits an open edit first, so its rename is part of what
+  gets flushed, then calls `Controller.shutdown(5.0)`, which flushes and stops the worker
+  with a 5 s timeout. `finish()` is idempotent. A save request after shutdown is ignored and
+  logged.
+- **Status bar:** a permanent label shows "Saving…", "Saved" (the tooltip is the path) or
+  "Save failed" (the tooltip is the error). A failure stays visible, even while later
+  attempts are running, until a save succeeds. Without autosave it shows "Autosave off".
+- **Untitled documents:** `app.untitled_path()` resolves
+  `QStandardPaths.AppDataLocation/untitled.gtree` in the app layer and passes it to
+  `MainWindow(autosave_path=...)`. To avoid overwriting the previous session's untitled work
+  on start-up, `app.main` reopens that file if it loads (`load_untitled`). Otherwise
+  (missing or invalid file) it starts a new document, and the `.bak` rotation keeps a copy
+  of any invalid file. Save As, Open, lock files and recent files are M8. Read-only
+  documents get no autosave service.
+- **Tests:** `pytest_configure` enables `QStandardPaths.setTestModeEnabled(True)`, and every
+  test that writes passes a `tmp_path` path explicitly. The kill test runs a writer
+  subprocess against a `tmp_path` file, SIGKILLs it at random moments six times, and
+  checks that the file and `.bak` always load and pass the invariants.

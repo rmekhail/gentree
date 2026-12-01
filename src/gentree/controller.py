@@ -5,6 +5,10 @@ Pipeline (CLAUDE.md rule 1)::
     Command.execute -> TreeModel.changed -> LayoutEngine.compute
         -> TreeScene.sync (redraw) -> AutosaveService.request_save(snapshot)
 
+The snapshot is taken here on the UI thread (``dump_document``); the
+:class:`~gentree.core.persistence.AutosaveService` encodes and writes it on its
+worker thread. Without an autosave service (tests, previews) nothing is saved.
+
 :meth:`Controller.push` is the only entry point for user actions. The model
 emits ``changed`` from inside the command; :meth:`Controller._on_model_changed`
 is the single subscriber that runs the remaining stages. Nothing else may call
@@ -20,12 +24,21 @@ The next successful pipeline run brings the scene back in line.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from gentree.core import layout
 from gentree.core.commands import AddChildCommand, Command, RenameCommand, UndoStack
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Position
 from gentree.core.model import TreeChange
-from gentree.core.schema import TreeDocument, check_encodable
+from gentree.core.persistence import FLUSH_TIMEOUT_S, AutosaveService
+from gentree.core.schema import (
+    TreeDocument,
+    TreeEncodeError,
+    ViewState,
+    check_encodable,
+    dump_document,
+    utc_now_iso,
+)
 from gentree.ui.tree_scene import TreeScene
 
 __all__ = ["Controller"]
@@ -41,9 +54,13 @@ class Controller:
         document: TreeDocument,
         scene: TreeScene,
         config: LayoutConfig = DEFAULT_CONFIG,
+        autosave: AutosaveService | None = None,
+        view_state: Callable[[], ViewState] | None = None,
     ) -> None:
         self._scene = scene
         self._config = config
+        self._autosave = autosave
+        self._view_state = view_state
         self._document = document
         self._undo = UndoStack(document.model)
         self.last_error: BaseException | None = None
@@ -67,6 +84,16 @@ class Controller:
     @property
     def config(self) -> LayoutConfig:
         return self._config
+
+    @property
+    def autosave(self) -> AutosaveService | None:
+        return self._autosave
+
+    def shutdown(self, timeout: float = FLUSH_TIMEOUT_S) -> bool:
+        """Flush pending autosaves (at most ``timeout`` s) and stop the worker."""
+        if self._autosave is None:
+            return True
+        return self._autosave.close(timeout)
 
     # --------------------------------------------------------------- actions
     def push(self, command: Command) -> bool:
@@ -137,7 +164,22 @@ class Controller:
             node.w, node.h = sizes[nid]
 
     def _request_save(self) -> None:
-        """AUTOSAVE HOOK (M7): ``AutosaveService.request_save(dump_document(doc))`` goes here.
+        """Last pipeline stage: snapshot on this (UI) thread, hand it to the autosave worker.
 
-        Intentionally a no-op until M7; this is the only place a save may be requested.
+        This is the only place a save is requested. ``modified`` and the current
+        viewport are stamped into the document first. A snapshot that cannot be
+        encoded is reported as a failed save (the model is left untouched).
         """
+        if self._autosave is None:
+            return
+        doc = self._document
+        doc.modified = utc_now_iso()
+        if self._view_state is not None:
+            doc.view = self._view_state()
+        try:
+            snapshot = dump_document(doc)
+        except TreeEncodeError as exc:
+            log.warning("cannot save: %s", exc)
+            self._autosave.report_failure(str(exc))
+            return
+        self._autosave.request_save(snapshot)
