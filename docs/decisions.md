@@ -80,3 +80,25 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   surrogates make `dump_document`/`BsonCodec.encode` raise `TreeEncodeError` (a `ValueError`).
   Normal UI input cannot produce them; M6/M7 should surface the error rather than crash.
 - **NUL characters** in names round-trip (BSON strings are length-prefixed).
+
+## M3: Layout engine
+- **Coordinates:** `compute` returns the **top-left corner** of each box (scene units, y down).
+  The tree's leftmost box edge is at x = 0 and the root's top is at y = 0.
+- **Sizes:** `sizes` maps ids to *box* sizes measured by the UI; missing ids use the minimum
+  box, extra ids are ignored. Every size goes through `clamp_size` (width clamped to
+  [140, 320], height at least 56), so the UI must draw boxes with `clamp_size`'d sizes.
+  `box_size_for_content(text_w, text_h)` adds `padding` on each side and clamps; the UI
+  should wrap text at `max_box_w - 2 * padding`. `max_box_w` lives in `LayoutConfig`.
+- **No contour compaction:** each subtree owns a horizontal band, sibling bands are `h_gap`
+  apart, so boxes never overlap (simplest O(n) algorithm matching the `subtree_w` formula).
+- **Wide parent over an asymmetric subtree:** centring on the midpoint of the first/last child
+  centres can make a parent box stick out past its children's band. The engine tracks subtree
+  extents (left/right of the node centre) instead of a single width, so the band grows on that
+  side. This equals the spec's `subtree_w` formula whenever the parent box fits over its
+  children (always true with uniform widths) and keeps both the no-overlap and centring
+  guarantees otherwise.
+- **Rows:** top-aligned. Each row is as tall as its tallest box; the next row starts `v_gap`
+  below it. Nodes in a row share the same y.
+- **Implementation:** iterative (pre-order list, reversed for post-order), so deep trees
+  (3,000+ levels) do not hit the recursion limit. `compute` mutates nothing; `Node.x/y/w/h`
+  are left for the UI to fill.
