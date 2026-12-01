@@ -90,7 +90,8 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   `box_size_for_content(text_w, text_h)` adds `padding` on each side and clamps; the UI
   should wrap text at `max_box_w - 2 * padding`. `max_box_w` lives in `LayoutConfig`.
 - **No contour compaction:** each subtree owns a horizontal band, sibling bands are `h_gap`
-  apart, so boxes never overlap (simplest O(n) algorithm matching the `subtree_w` formula).
+  apart, so boxes never overlap (simplest O(n) algorithm; it follows the `subtree_w`
+  formula except for the per-parent overhang described in the next bullet).
 - **Divergence from the literal `subtree_w` formula (intended):** the engine tracks each
   subtree's left/right extent around the node centre instead of a single width. When a
   parent wider than its children's centre span sits over children of unequal widths,
@@ -124,3 +125,54 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   back at the parent that lists it. It is O(n) instead of O(k^2) per parent.
 - `dump_document` derives `order` from `enumerate(children)` during the pre-order walk
   instead of `list.index`, so it is O(n) for wide parents.
+
+## M4: Static rendering
+- **Pipeline wiring:** `Controller` (in `controller.py`) is the only subscriber to
+  `TreeModel.changed`. Each change runs `TreeScene.measure(model)` (create/update items and
+  return box sizes), then `layout.compute`, then fills the nodes' runtime `x/y/w/h` caches,
+  then `TreeScene.sync(model, positions)`, then `_request_save()`. `_request_save()` is the
+  marked M7 autosave hook and is a no-op for now. All user actions go through
+  `Controller.push(command)`. The initial draw and `set_document` run layout and sync
+  without the save hook, because they are not mutations.
+- **Measuring is a scene step:** text measurement needs Qt, so the scene measures before
+  layout. `NodeItem` measures its `QTextDocument` (natural width rounded up, wrapping at
+  `max_box_w - 2*padding`) and stores `box_size_for_content(...)` as its box size. The
+  scene draws each box at exactly that size and the layout receives the same numbers, so
+  scene geometry equals the layout's assumptions. Text is laid out across the box's inner
+  width (centred) and centred vertically. Labels are only re-measured when the name
+  changes.
+- **Text direction:** the document's default `QTextOption` uses `LayoutDirectionAuto`, so
+  direction is detected per paragraph (mixed LTR/RTL lines work). Text is plain
+  (`setPlainText`); the model keeps the name verbatim, and display is the only place Qt
+  may treat `\r\n` differently.
+- **Empty names** draw an empty minimum box (no placeholder text). Placeholder or edit
+  behaviour belongs to M5/M6.
+- **Edges:** each child has one `EdgeItem` (z = 0; nodes use z = 1). The route goes from the
+  parent's bottom-centre down to a bus line `v_gap/2` above the child row, across, then down
+  to the child's top-centre. Siblings share the bus line, and it never crosses a box because
+  rows are spaced by `v_gap` below the tallest box.
+- **Stage errors are isolated in the controller** (M1 carry-over). Exceptions raised by
+  measure, layout, sync or save inside `model.changed` are caught by the controller, logged
+  with `logging.exception`, and stored in `Controller.last_error`. They never propagate into
+  the command, so a command that mutated the model is always recorded on the undo stack and
+  can be undone, and the model stays valid. The next successful run redraws everything from
+  the model. `core/` is unchanged; `Event.emit` still fails loudly for other observers.
+- **Read-only documents** (newer file version, M2): `Controller.push` refuses commands and
+  returns False. Read-only status UI is left for M8.
+- **Zoom:** the factor is clamped to [0.2, 3] for Ctrl+wheel (1.15x per notch, anchored
+  under the cursor), `set_zoom`, and views restored from a file (`apply_view_state`; NaN or
+  non-positive values become 1.0). The constants live in `tree_view.py` because they are not
+  fonts or colours.
+- **Fit (Ctrl+0):** fits the content plus a 24-unit margin. The zoom is clamped to
+  [0.2, 1.0], so Fit never magnifies a small tree; a tree too big for 0.2x is centred at
+  0.2x. It is a `QAction` in a View menu on the main window.
+- **Pan:** middle-button drag, or left drag while Space is held, moves the scrollbars. The
+  view's scene rect is the content extended by one viewport on every side, so even a small
+  tree can be panned. Space state resets on focus loss.
+- **Initial viewport:** a new document is centred on its content. A document passed to
+  `MainWindow(document)` restores its saved `view` (zoom clamped). Both are applied
+  synchronously in the constructor; the resize anchor is the view centre, so they survive
+  the first layout. Writing the current viewport back into `TreeDocument.view` is left to
+  M7/M8 (saving).
+- **Naming:** the `NodeItem` label setter is `set_label`, not `set_name`, so the AST guard
+  against model mutation primitives outside commands stays meaningful.
