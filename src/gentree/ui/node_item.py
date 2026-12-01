@@ -95,7 +95,7 @@ class OverlayButton(QGraphicsObject):
         super().__init__(parent)
         self._label = text
         self._hovered = False
-        self._pressed = False
+        self._press_screen_rect: QRectF | None = None
         metrics = QFontMetricsF(theme.button_font())
         width = math.ceil(metrics.horizontalAdvance(text)) + 2 * theme.BUTTON_H_PADDING
         self._rect = QRectF(0.0, 0.0, float(width), theme.BUTTON_HEIGHT)
@@ -155,17 +155,27 @@ class OverlayButton(QGraphicsObject):
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
+            # Latch the button's on-screen rectangle at press time (local units are
+            # device pixels). Qt hit-tests the press before giving focus away, so
+            # the press may commit an edit whose relayout moves this button before
+            # the press even arrives here; in that case the rectangle is centred
+            # on the press point. The release is tested against this latched
+            # rectangle, so the click still counts exactly once.
+            screen = event.screenPos().toPointF()
+            rect = self._rect.translated(screen - event.pos())
+            if not rect.contains(screen):
+                rect.moveCenter(screen)
+            self._press_screen_rect = rect
             event.accept()  # become the mouse grabber so we get the release
             return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        was_pressed, self._pressed = self._pressed, False
+        pressed, self._press_screen_rect = self._press_screen_rect, None
         if (
-            was_pressed
+            pressed is not None
             and event.button() == Qt.MouseButton.LeftButton
-            and self._rect.contains(event.pos())
+            and pressed.contains(event.screenPos().toPointF())
         ):
             event.accept()
             self.clicked.emit()
@@ -245,8 +255,10 @@ class NameEditor(QGraphicsTextItem):
     """The label of a :class:`NodeItem`, which doubles as its in-place editor.
 
     While editable: Enter commits, Shift+Enter inserts a newline, Esc cancels and
-    losing focus (except to another window or a popup) commits. The editor only
+    losing focus commits. The editor only
     reports these to its node; it never touches the model.
+
+    Any focus loss commits, including switching windows or opening a popup.
     """
 
     def __init__(self, node: NodeItem) -> None:
@@ -273,11 +285,7 @@ class NameEditor(QGraphicsTextItem):
 
     def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802 - Qt override
         super().focusOutEvent(event)
-        if event.reason() in (
-            Qt.FocusReason.ActiveWindowFocusReason,
-            Qt.FocusReason.PopupFocusReason,
-        ):
-            return  # temporary: editing resumes when the window/popup gives focus back
+        # Any focus loss commits, including window deactivation and popups.
         if self._node.is_editing:
             self._node.on_editor_commit()
 

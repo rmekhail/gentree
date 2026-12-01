@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QFocusEvent, QKeyEvent, QKeySequence
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 from pytestqt.qtbot import QtBot
 
 from gentree.controller import Controller
@@ -799,19 +799,92 @@ def test_editing_another_node_commits_first(window: MainWindow) -> None:
     assert window.scene.editing_node_id == root
 
 
-def test_window_deactivation_does_not_commit(window: MainWindow) -> None:
+@pytest.mark.parametrize(
+    "reason",
+    [
+        Qt.FocusReason.ActiveWindowFocusReason,
+        Qt.FocusReason.PopupFocusReason,
+        Qt.FocusReason.MouseFocusReason,
+        Qt.FocusReason.OtherFocusReason,
+    ],
+)
+def test_any_focus_loss_commits(window: MainWindow, reason: Qt.FocusReason) -> None:
     root = window.controller.document.model.root_id
     type_text(window, "Half")
     text_item = item(window, root).text_item
-    window.scene.sendEvent(
-        text_item, QFocusEvent(QEvent.Type.FocusOut, Qt.FocusReason.ActiveWindowFocusReason)
-    )
-    assert window.scene.editing_node_id == root
-    assert window.controller.document.model.node(root).name == ""
-    window.scene.sendEvent(
-        text_item, QFocusEvent(QEvent.Type.FocusOut, Qt.FocusReason.MouseFocusReason)
-    )
+    window.scene.sendEvent(text_item, QFocusEvent(QEvent.Type.FocusOut, reason))
     assert window.controller.document.model.node(root).name == "Half"
+    assert window.scene.editing_node_id is None
+
+
+def test_real_window_deactivation_commits(window: MainWindow, qtbot: QtBot) -> None:
+    root = window.controller.document.model.root_id
+    type_text(window, "Away")
+    other = QWidget()
+    qtbot.addWidget(other)
+    other.show()
+    other.activateWindow()
+    qtbot.waitUntil(lambda: window.controller.document.model.node(root).name == "Away")
+    assert window.scene.editing_node_id is None
+
+
+def test_close_while_editing_commits(window: MainWindow, qtbot: QtBot) -> None:
+    c = window.controller
+    root = c.document.model.root_id
+    type_text(window, "\u05e9\u05e8\u05d4")
+    window.close()
+    assert c.document.model.node(root).name == "\u05e9\u05e8\u05d4"
+    assert c.undo_stack.undo_count == 1
+    assert window.scene.editing_node_id is None
+
+
+def three_kids(window: MainWindow) -> tuple[Controller, list[str]]:
+    c, root = committed_window(window)
+    kids = []
+    for name in ("a", "b", "c"):
+        cmd = AddChildCommand(root, name)
+        c.push(cmd)
+        kids.append(cmd.node_id)
+    return c, kids
+
+
+def click_overlay_button(window: MainWindow, qtbot: QtBot, nid: str, which: str) -> NodeItem:
+    view = window.view
+    it = item(window, nid)
+    qtbot.mouseMove(view.viewport(), QPoint(1, 1))
+    qtbot.mouseMove(view.viewport(), viewport_point(window, nid))
+    overlay = it.overlay
+    assert overlay is not None
+    button = overlay.add_button if which == "add" else overlay.edit_button
+    p = button_vp_rect(window, button).center().toPoint()
+    qtbot.mouseMove(view.viewport(), p)
+    qtbot.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=p)
+    return it
+
+
+def test_add_child_click_on_node_moved_by_commit(window: MainWindow, qtbot: QtBot) -> None:
+    """Regression: the commit on press relayouts and moves the button before release."""
+    c, (a, _b, cc) = three_kids(window)
+    window.edit_node(a)
+    type_text(window, "W" * 40)
+    x_before = item(window, cc).pos().x()
+    it = click_overlay_button(window, qtbot, cc, "add")
+    model = c.document.model
+    assert model.node(a).name == "W" * 40
+    assert it.pos().x() > x_before  # the target moved during the click
+    assert len(model.children_of(cc)) == 1
+    assert window.scene.editing_node_id == model.children_of(cc)[0]
+
+
+def test_edit_click_on_node_moved_by_commit(window: MainWindow, qtbot: QtBot) -> None:
+    c, (a, _b, cc) = three_kids(window)
+    window.edit_node(a)
+    type_text(window, "W" * 40)
+    x_before = item(window, cc).pos().x()
+    it = click_overlay_button(window, qtbot, cc, "edit")
+    assert c.document.model.node(a).name == "W" * 40
+    assert it.pos().x() > x_before
+    assert window.scene.editing_node_id == cc
 
 
 def test_rename_relayouts_without_overlap(window: MainWindow) -> None:

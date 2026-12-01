@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import QMainWindow, QWidget
 
 from gentree.controller import Controller
@@ -98,6 +98,11 @@ class MainWindow(QMainWindow):
         except TreeEncodeError as exc:
             self.statusBar().showMessage(f"Name not changed: {exc}", NAME_ERROR_MESSAGE_MS)
             return False
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt override
+        # Closing is the last focus loss: commit an open edit so typed text is kept.
+        self.scene.commit_edit()
+        super().closeEvent(event)
 
     def _apply_initial_view(self) -> None:
         if self._restore_view:

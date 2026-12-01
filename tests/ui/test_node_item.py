@@ -903,3 +903,24 @@ def test_scene_cancel_and_begin_other_commits(view: TreeView) -> None:
     scene.begin_edit(b)
     assert renames == [(a, "typed")]
     assert scene.editing_node_id == b
+
+
+def test_button_click_survives_button_moving_before_release(view: TreeView, qtbot: QtBot) -> None:
+    """Regression (M6): a relayout between press and release must not drop the click."""
+    node = next(iter(view.tree_scene.node_items().values()))
+    node.show_overlay()
+    overlay = node.overlay
+    assert overlay is not None
+    fired: list[bool] = []
+    overlay.add_button.clicked.connect(lambda: fired.append(True))
+    p = vp_rect(view, overlay.add_button).center().toPoint()
+    qtbot.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=p)
+    node.setPos(node.pos() + QPointF(300, 0))  # what a relayout during the press does
+    qtbot.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=p)
+    assert fired == [True]
+    # a release far from where the press happened still cancels
+    p = vp_rect(view, overlay.add_button).center().toPoint()
+    qtbot.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=p)
+    node.setPos(node.pos() - QPointF(300, 0))
+    qtbot.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=p + QPoint(200, 200))
+    assert fired == [True]

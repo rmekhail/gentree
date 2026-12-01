@@ -247,9 +247,18 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
 - **Focus loss commits:** clicking empty space, another node or a button, starting another
   edit, and Add Child (button or Tab) all commit the current edit first. Tab therefore
   commits the edited name, then adds a child under that node, two undo entries in that
-  order. Losing focus because the window was deactivated (`ActiveWindowFocusReason`) or a
-  popup opened (`PopupFocusReason`) does not commit; the edit continues when focus comes
-  back.
+  order. **Any** focus loss commits, including window deactivation
+  (`ActiveWindowFocusReason`) and popups (`PopupFocusReason`). CLAUDE.md says "Edit commits
+  on Enter or focus loss" without exceptions, and an earlier exemption let typed text be
+  lost when the window closed. `MainWindow.closeEvent` also commits an open edit before
+  closing, so closing or quitting never drops typed text (the M7 flush must run after this
+  commit).
+- **Button clicks survive relayout:** a press on an overlay button may commit an edit and
+  relayout synchronously, moving the button before the press or release is delivered.
+  `OverlayButton` latches its on-screen rectangle at press time (centred on the press point
+  if the button already moved) and tests the release against that rectangle. A click on
+  **+ Child** or **Edit** therefore acts exactly once for the node it was pressed on, and a
+  release far away still cancels.
 - **Commit path:** `TreeScene.commit_edit()` reads the edited text, leaves edit mode and, if
   the text differs from the label, emits `rename_requested(id, text)`. `MainWindow.rename_node`
   calls `Controller.rename(id, text)`, which pushes a `RenameCommand`, so the normal pipeline
