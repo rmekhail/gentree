@@ -10,6 +10,7 @@ import time
 import tomllib
 from pathlib import Path
 
+import pytest
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QMainWindow
 from pytestqt.qtbot import QtBot
@@ -68,9 +69,19 @@ def test_pyproject_config_is_sane() -> None:
     assert "tests" in tool["pytest"]["ini_options"]["testpaths"]
 
 
-def test_main_opens_a_visible_main_window_and_returns_exit_code(qtbot: QtBot) -> None:
-    """Call the real app.main(); inspect the top-level window from inside the loop."""
+def test_main_opens_a_visible_main_window_and_returns_exit_code(
+    qtbot: QtBot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Call the real app.main(); inspect the top-level window from inside the loop.
+
+    The untitled autosave location is redirected to ``tmp_path`` so the test never
+    reads or writes real (or shared test-mode) application data.
+    """
+    import gentree.app
     from gentree.app import main
+
+    untitled = tmp_path / "appdata" / "untitled.gtree"
+    monkeypatch.setattr(gentree.app, "untitled_path", lambda: untitled)
 
     seen: list[tuple[str, bool]] = []
 
@@ -104,9 +115,55 @@ def _drain_late_quit_events() -> None:
         loop.exec()
 
 
-def test_python_dash_m_gentree_stays_running_without_errors() -> None:
-    """Literally run ``python -m gentree`` offscreen; it must enter the event loop."""
-    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+HERMETIC_SITECUSTOMIZE = """
+import os
+from pathlib import Path
+
+import gentree.app
+
+_target = Path(os.environ["GENTREE_TEST_UNTITLED"])
+
+
+def _untitled_path():
+    Path(os.environ["GENTREE_TEST_MARKER"]).write_text(str(_target))
+    return _target
+
+
+gentree.app.untitled_path = _untitled_path
+"""
+
+
+def hermetic_env(tmp_path: Path) -> dict[str, str]:
+    """Environment for running the real app in a subprocess without real user data.
+
+    On macOS QStandardPaths ignores HOME, so a ``sitecustomize`` module placed on
+    PYTHONPATH redirects ``gentree.app.untitled_path`` into ``tmp_path`` and leaves
+    a marker proving the redirect was used. HOME/XDG are redirected as well.
+    """
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(HERMETIC_SITECUSTOMIZE, encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    pythonpath = os.pathsep.join(p for p in (str(site_dir), os.environ.get("PYTHONPATH")) if p)
+    return {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "PYTHONPATH": pythonpath,
+        "HOME": str(home),
+        "XDG_DATA_HOME": str(home / "xdg-data"),
+        "XDG_CONFIG_HOME": str(home / "xdg-config"),
+        "GENTREE_TEST_UNTITLED": str(tmp_path / "appdata" / "untitled.gtree"),
+        "GENTREE_TEST_MARKER": str(tmp_path / "untitled-redirected"),
+    }
+
+
+def test_python_dash_m_gentree_stays_running_without_errors(tmp_path: Path) -> None:
+    """Literally run ``python -m gentree`` offscreen; it must enter the event loop.
+
+    Hermetic: the untitled autosave path points into ``tmp_path``.
+    """
+    env = hermetic_env(tmp_path)
     proc = subprocess.Popen(
         [sys.executable, "-m", "gentree"],
         env=env,
@@ -122,6 +179,8 @@ def test_python_dash_m_gentree_stays_running_without_errors() -> None:
         _out, err = proc.communicate(timeout=10)
     assert still_running, err.decode(errors="replace")
     assert b"Traceback" not in err
+    marker = tmp_path / "untitled-redirected"
+    assert marker.read_text() == env["GENTREE_TEST_UNTITLED"]
 
 
 def test_ui_uses_no_literal_fonts_or_colors_outside_theme() -> None:
