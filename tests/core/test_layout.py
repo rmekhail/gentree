@@ -239,7 +239,7 @@ def test_unequal_children_under_wide_parent_exceed_formula_within_bound() -> Non
     raw_sizes=st.lists(size_st, max_size=31),
 )
 def test_property_excess_over_formula_is_bounded(parents: list[int], raw_sizes: list[Size]) -> None:
-    """Each subtree's span exceeds the formula's max(w, band) by at most the documented bound."""
+    """Per parent: span - max(w, children's actual spans + gaps) <= the documented bound."""
     cfg = DEFAULT_CONFIG
     model, ids = tree_from_parents(parents)
     sizes = dict(zip(ids, raw_sizes, strict=False))

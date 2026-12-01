@@ -16,14 +16,17 @@ Algorithm
 Each subtree occupies its own horizontal band; sibling bands are separated by
 ``h_gap`` and never interleave, so boxes cannot overlap. A parent is centred
 on the midpoint of its first and last child's centres. The engine tracks each
-subtree's left/right extent around the node centre rather than one width. That
-equals the spec's ``subtree_w = max(box_w, sum(child subtree widths) +
-h_gap * (k - 1))`` except when a parent wider than its children's centre span
-sits over children of unequal widths: centring then makes the parent box
-overhang one side of the children's band, and the band is widened on that side
-instead of shrinking the neighbour gap below ``h_gap``. The excess is at most
-``(max_box_w - 2 * min_box_w - h_gap) / 2`` (4 units with the defaults); e.g. a
-320-wide root over leaves 140 and 150 spans 323.5 instead of 322.
+subtree's left/right extent around the node centre rather than one width. When a
+parent wider than its children's centre span sits over children of unequal
+widths, centring makes the parent box overhang one side of the children's band;
+the band is widened on that side instead of shrinking a neighbour gap below
+``h_gap``. Per parent, ``span - max(box_w, sum(children's actual spans) +
+h_gap * (k - 1))`` is at most ``(max_box_w - 2 * min_box_w - h_gap) / 2`` (4
+units with the defaults; an upper bound, not tight). Across the tree, the
+excess over the literal recursive ``subtree_w`` formula accumulates once per
+overhanging parent and is unbounded in total (e.g. a 320-wide root over leaves
+140 and 150 spans 323.5 instead of 322; k such parents side by side add up).
+No overlap, full ``h_gap``, centring and sibling order always hold.
 Rows are top-aligned: every row is as tall as its tallest box, and the next
 row starts ``v_gap`` below it.
 """

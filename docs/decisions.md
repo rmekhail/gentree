@@ -92,19 +92,26 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
 - **No contour compaction:** each subtree owns a horizontal band, sibling bands are `h_gap`
   apart, so boxes never overlap (simplest O(n) algorithm matching the `subtree_w` formula).
 - **Divergence from the literal `subtree_w` formula (intended):** the engine tracks each
-  subtree's left/right extent around the node centre instead of a single width. This equals
-  `max(w, sum(subtree_w(children)) + h_gap*(k-1))` except when a parent wider than its
-  children's centre span sits over children of unequal widths. Then centring the parent on
-  the midpoint of its first/last child centres makes its box overhang one side of the
-  children's band, and the subtree grows on that side. This happens within default bounds:
-  a 320-wide root over leaves 140 and 150 spans 323.5 rather than 322 (root centre 158.5,
-  overhang 1.5 on the left). The excess is at most `(max_box_w - 2*min_box_w - h_gap)/2`
-  = 4 units with the defaults (the nearest two child centres are at least
-  `min_box_w + h_gap` apart, and any band edge is at least `min_box_w/2` from a child
-  centre). Reason: the spec's explicit guarantees (no overlap, full `h_gap` between sibling
-  subtrees, parent x = midpoint of first/last child centres) win over the width formula.
-  Honouring the literal width would force either off-centre parents or neighbour gaps
-  narrower than `h_gap`.
+  subtree's left/right extent around the node centre instead of a single width. When a
+  parent wider than its children's centre span sits over children of unequal widths,
+  centring it on the midpoint of its first/last child centres makes its box overhang one
+  side of the children's band, and the subtree grows on that side. Example within default
+  bounds: a 320-wide root over leaves 140 and 150 spans 323.5 instead of 322 (root centre
+  158.5, overhang 1.5 on the left).
+  - **Per-parent bound:** for each parent,
+    `span - max(w, sum(children's actual spans) + h_gap*(k-1))`
+    is at most `(max_box_w - 2*min_box_w - h_gap)/2`, which is 4 with the defaults. This is
+    an upper bound, not tight (the largest value observed with the defaults is 2.0). It is
+    measured against the children's *actual* spans, not against the recursive formula.
+  - **No whole-tree bound:** across the tree, the excess over the literal recursive
+    `subtree_w` formula accumulates once per overhanging parent, so it is unbounded in
+    total. For example, a root with k children, each a 320-wide parent over leaves 140 and
+    148, exceeds the recursive formula by 2*k.
+  - **Guarantees kept:** no overlap, full `h_gap` between sibling subtrees, parent x =
+    midpoint of first/last child centres, and sibling order all hold in every case.
+  - **Reason:** these explicit spec guarantees win over the width formula. Honouring the
+    literal width would force either off-centre parents or neighbour gaps narrower than
+    `h_gap`.
 - **Rows:** top-aligned. Each row is as tall as its tallest box; the next row starts `v_gap`
   below it. Nodes in a row share the same y.
 - **Implementation:** iterative (pre-order list, reversed for post-order), so deep trees
