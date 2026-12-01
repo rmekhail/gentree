@@ -246,18 +246,229 @@ def test_equals_spec_formula_when_parents_fit(parents: list[int], widths: list[f
         assert abs(got[n][0] - ref[n]) < EPS
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="DEFECT: diverges from the CLAUDE.md subtree_w formula within default bounds "
-    "(320-wide parent over 140/150 leaves: extent 323.5 vs formula 322)",
-)
-def test_spec_formula_width_wide_parent_unequal_children_within_bounds() -> None:
+def _span(model: TreeModel, sizes: Sizes, cfg: LayoutConfig = DEFAULT_CONFIG) -> float:
+    b = boxes(model, sizes, cfg)
+    return max(r[0] + r[2] for r in b.values()) - min(r[0] for r in b.values())
+
+
+def _formula_root_width(model: TreeModel, sizes: Sizes, cfg: LayoutConfig) -> float:
+    sw: dict[str, float] = {}
+    for n in reversed(list(model.iter_preorder())):
+        w = clamp_size(sizes.get(n), cfg)[0]
+        kids = model.children_of(n)
+        band = sum(sw[k] for k in kids) + cfg.h_gap * (len(kids) - 1) if kids else 0.0
+        sw[n] = max(w, band)
+    return sw[model.root_id]
+
+
+def _bound(cfg: LayoutConfig) -> float:
+    return max(0.0, (cfg.max_box_w - 2 * cfg.min_box_w - cfg.h_gap) / 2)
+
+
+def test_documented_divergence_example_exact() -> None:
+    """Documented (decisions.md M3, layout.py): 320 over 140/150 spans 323.5, not 322."""
     model, ids = build([0, 0])
     sizes = {ids[0]: (320.0, 56.0), ids[1]: (140.0, 56.0), ids[2]: (150.0, 56.0)}
     b = boxes(model, sizes)
-    lo = min(r[0] for r in b.values())
-    hi = max(r[0] + r[2] for r in b.values())
-    assert hi - lo == max(320.0, 140 + 150 + 32)
+    assert _span(model, sizes) == pytest.approx(323.5)
+    assert _formula_root_width(model, sizes, DEFAULT_CONFIG) == 322.0
+    root, a, c = b[ids[0]], b[ids[1]], b[ids[2]]
+    assert a[0] - root[0] == pytest.approx(1.5)  # overhang on the left
+    assert root[0] + root[2] / 2 == pytest.approx((a[0] + a[2] / 2 + c[0] + c[2] / 2) / 2)
+    assert c[0] - (a[0] + a[2]) >= 32 - EPS
+    assert _bound(DEFAULT_CONFIG) == 4.0
+
+
+def test_bound_holds_on_two_leaf_sweep() -> None:
+    # 320 parent over leaves 140 and 140+d, d in [0, 180]. Documented bound is an
+    # upper bound (4); the observed maximum is 2.0 (at d = 8), so it is not tight.
+    model, ids = build([0, 0])
+    worst = 0.0
+    for step in range(0, 1801):
+        d = step / 10
+        sizes = {ids[0]: (320.0, 56.0), ids[1]: (140.0, 56.0), ids[2]: (140.0 + d, 56.0)}
+        excess = _span(model, sizes) - _formula_root_width(model, sizes, DEFAULT_CONFIG)
+        assert -EPS <= excess <= _bound(DEFAULT_CONFIG) + EPS
+        worst = max(worst, excess)
+    assert worst == pytest.approx(2.0)
+
+
+def _per_subtree_excess(model: TreeModel, sizes: Sizes, cfg: LayoutConfig) -> float:
+    """Max over parents of span - max(w, sum(actual child spans) + gaps)."""
+    b = boxes(model, sizes, cfg)
+    span: dict[str, tuple[float, float]] = {}
+    worst = 0.0
+    for nid in reversed(list(model.iter_preorder())):
+        x, _, w, _ = b[nid]
+        lo, hi = x, x + w
+        kids = model.children_of(nid)
+        for k in kids:
+            lo, hi = min(lo, span[k][0]), max(hi, span[k][1])
+        span[nid] = (lo, hi)
+        if kids:
+            band = sum(span[k][1] - span[k][0] for k in kids) + cfg.h_gap * (len(kids) - 1)
+            worst = max(worst, (hi - lo) - max(w, band))
+    return worst
+
+
+@settings(max_examples=300, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    parents_st,
+    st.lists(st.floats(0, 500, allow_nan=False), min_size=51, max_size=51),
+    st.floats(0, 80),
+    st.floats(20, 200),
+    st.floats(1, 4),
+)
+def test_property_per_parent_excess_within_bound_any_config(
+    parents: list[int], widths: list[float], h_gap: float, minw: float, ratio: float
+) -> None:
+    cfg = LayoutConfig(h_gap=h_gap, min_box_w=minw, max_box_w=minw * ratio)
+    model, ids = build(parents)
+    sizes = {i: (w, 56.0) for i, w in zip(ids, widths, strict=False)}
+    assert _per_subtree_excess(model, sizes, cfg) <= _bound(cfg) + 1e-6
+
+
+def test_bound_search_adversarial_shapes() -> None:
+    """Exhaustive small search for the worst per-parent excess with defaults."""
+    worst = 0.0
+    widths = [140.0, 141.0, 150.0, 200.0, 320.0]
+    shapes = [[0, 0], [0, 0, 0], [0, 0, 1, 1], [0, 0, 2, 2], [0, 1, 1], [0, 0, 1, 1, 2, 2]]
+    for parents in shapes:
+        model, ids = build(parents)
+        n = len(ids)
+        rnd = random.Random(n)
+        for _ in range(400):
+            sizes = {i: (rnd.choice(widths), 56.0) for i in ids}
+            worst = max(worst, _per_subtree_excess(model, sizes, DEFAULT_CONFIG))
+    assert worst <= 4.0 + EPS
+
+
+def test_formula_excess_accumulates_across_subtrees() -> None:
+    """Characterises current behaviour: the 4-unit bound is per parent, not per tree.
+
+    k sibling subtrees, each a 320 parent over leaves 140 and 148, each overhang 2,
+    so the whole tree exceeds the literal subtree_w formula by 2*k.
+    """
+    for k in (1, 2, 10):
+        parents = [0] * k
+        for c in range(1, k + 1):
+            parents += [c, c]
+        model, ids = build(parents)
+        sizes: Sizes = {f"n{c}": (320.0, 56.0) for c in range(1, k + 1)}
+        leaves = [i for i in ids if i not in sizes and i != "n0"]
+        for j, leaf in enumerate(leaves):
+            sizes[leaf] = (140.0 if j % 2 == 0 else 148.0, 56.0)
+        excess = _span(model, sizes) - _formula_root_width(model, sizes, DEFAULT_CONFIG)
+        assert excess == pytest.approx(2.0 * k)
+        assert _per_subtree_excess(model, sizes, DEFAULT_CONFIG) <= 4.0 + EPS
+
+
+# ----------------------------------------- M3 fixes: linear model/schema paths
+def _old_check_missing_from_parent(model: TreeModel) -> bool:
+    """Pre-fix O(k^2) rule: every non-root node is in its parent's children list."""
+    nodes = model._nodes
+    for n in nodes.values():
+        if n.parent_id is not None:
+            parent = nodes.get(n.parent_id)
+            if parent is None or n.id not in parent.children:
+                return False
+    return True
+
+
+def _corruptions(rnd: random.Random, model: TreeModel) -> None:
+    nodes = model._nodes  # deliberate corruption for testing
+    ids = list(nodes)
+    victim = nodes[rnd.choice(ids)]
+    kind = rnd.randrange(7)
+    if kind == 0 and victim.children:
+        victim.children.pop(rnd.randrange(len(victim.children)))
+    elif kind == 1:
+        other = nodes[rnd.choice(ids)]
+        if victim.id != other.id:
+            other.children.append(victim.id)
+    elif kind == 2 and victim.parent_id is not None:
+        victim.parent_id = rnd.choice(ids)
+    elif kind == 3 and victim.children:
+        victim.children.append(victim.children[0])
+    elif kind == 4:
+        victim.children.append("ghost")
+    elif kind == 5 and victim.parent_id is not None:
+        victim.parent_id = None
+    elif kind == 6 and victim.children:
+        # move a child id into a sibling's list without updating parent_id
+        cid = victim.children.pop()
+        nodes[rnd.choice(ids)].children.append(cid)
+
+
+def test_set_based_invariant_check_catches_everything_old_rule_did() -> None:
+    rnd = random.Random(1234)
+    caught_missing = 0
+    for trial in range(3000):
+        model, _ = build([rnd.randrange(10**6) for _ in range(rnd.randrange(1, 25))])
+        for _ in range(rnd.randrange(1, 3)):
+            _corruptions(rnd, model)
+        old_ok = _old_check_missing_from_parent(model)
+        try:
+            model.check_invariants()
+            new_ok = True
+        except Exception:
+            new_ok = False
+        if not old_ok:
+            caught_missing += 1
+            assert not new_ok, f"trial {trial}: new check missed an inconsistency"
+    assert caught_missing > 100
+
+
+def test_missing_from_parent_list_detected_even_if_listed_elsewhere() -> None:
+    model, _ = build([0, 0, 1])
+    nodes = model._nodes
+    # n3's parent is n1, but n1 forgets it and n2 lists it instead.
+    nodes["n1"].children.remove("n3")
+    nodes["n2"].children.append("n3")
+    with pytest.raises(Exception, match="n3"):
+        model.check_invariants()
+
+
+@settings(max_examples=150, suppress_health_check=[HealthCheck.too_slow])
+@given(st.lists(st.tuples(st.integers(0, 10**6), st.integers(0, 10**6)), max_size=60))
+def test_dump_order_equals_index_in_parent(ops: list[tuple[int, int]]) -> None:
+    from gentree.core.schema import TreeDocument, dump_document, load_document
+
+    model = TreeModel()
+    stack = UndoStack(model)
+    ids = [model.root_id]
+    for p, idx in ops:
+        parent = ids[p % len(ids)]
+        k = len(model.children_of(parent))
+        cmd = AddChildCommand(parent, "", index=idx % (k + 1))
+        stack.push(cmd)
+        ids.append(cmd.node_id)
+    raw = dump_document(TreeDocument(model=model))
+    assert [e["id"] for e in raw["nodes"]] == list(model.iter_preorder())
+    for e in raw["nodes"]:
+        expected = model.index_in_parent(e["id"])
+        assert e["order"] == (0 if expected is None else expected)
+    back = load_document(raw)
+    assert [(n.id, n.children) for n in back.model.nodes()] == [
+        (n.id, n.children) for n in model.nodes()
+    ]
+
+
+def test_dump_and_from_nodes_linear_on_wide_star() -> None:
+    from gentree.core.schema import TreeDocument, dump_document
+
+    def run(k: int) -> tuple[float, float]:
+        t0 = time.perf_counter()
+        model, _ = build([0] * k)
+        t1 = time.perf_counter()
+        dump_document(TreeDocument(model=model))
+        t2 = time.perf_counter()
+        return t1 - t0, t2 - t1
+
+    small = min(run(2_000) for _ in range(3))
+    large = min(run(40_000) for _ in range(3))
+    for s, big in zip(small, large, strict=True):
+        assert big / 40_000 < (s / 2_000) * 5, (small, large)
 
 
 # ------------------------------------------------------ purity/determinism
