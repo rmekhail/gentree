@@ -44,3 +44,39 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   repr, never authoritative; the layout API (M3) returns positions as a dict.
 - **`TreeModel.from_nodes`:** validated constructor (copies input, raises `TreeInvariantError`
   without partial construction). Provided as the hook the schema/codec layer will build on.
+
+## M2: Schema + BSON codec
+- **Split of responsibilities:** `schema.py` owns the file shape (`dump_document` -> plain
+  `FileDict` snapshot, `load_document` -> validated `TreeDocument`) and migrations; `codec.py`
+  only converts `FileDict` <-> bytes (`Codec` protocol, `BsonCodec`), plus the convenience
+  wrappers `encode_document`/`decode_document`. This lets M7 snapshot on the UI thread
+  (`dump_document`) and encode on the worker (`codec.encode`).
+- **`TreeDocument`:** dataclass holding the `TreeModel` plus `title`, `created`, `modified`,
+  `app_version`, `view: ViewState`, and the non-persisted `read_only`/`warnings`.
+  `TreeDocument.new()` = one empty root, title "Untitled". Timestamps are UTC ISO-8601 with
+  seconds precision. Updating `modified` on save is left to the save path (M7).
+- **`app_version`:** on load the file's value is kept on the document; on save the running
+  app's version is always written.
+- **`order`:** a node's index in its parent's children (root: 0). On load siblings are sorted
+  by `order`; gaps are allowed, duplicates among siblings, negatives and non-integers are
+  errors. The position of entries in the `nodes` list is irrelevant.
+- **Ids:** loaded ids must be uuid4 in canonical lowercase hyphenated form (`str(UUID(x)) == x`
+  and version 4); anything else is `InvalidTreeFile`.
+- **Strict vs lenient fields:** `format`, `version`, `root_id`, `nodes` and every node field
+  are required. `app_version`, `title`, `created`, `modified`, `view` (and each view key)
+  default if missing, but are errors if present with the wrong type or an invalid value
+  (non-ISO timestamp, non-finite or non-positive zoom). Zoom is not clamped here (UI concern).
+  `root_id` must equal the single node with `parent_id: None`. An empty `nodes` list is
+  invalid. Unknown fields are ignored and not preserved on re-save.
+- **Versions:** `version` must be an integer >= 1 (bools rejected). Older versions run through
+  `MIGRATIONS[n]` (n -> n+1, empty at v1). A version greater than `CURRENT_VERSION` is treated
+  as a newer major version: it is validated with the current rules and, if valid, opened with
+  `read_only=True` and a warning; if invalid it fails like any other file.
+- **Errors:** every load problem raises `InvalidTreeFile` (name fixed by spec, so ruff N818 is
+  suppressed) with a user-readable sentence; BSON-level failures (truncation, bad UTF-8,
+  trailing bytes, garbage) collapse into one "damaged or not a Gentree file" message. All
+  validation happens before the model is built, so nothing is partially loaded.
+- **Unencodable names:** the model still accepts any `str` (M1); names or titles with lone
+  surrogates make `dump_document`/`BsonCodec.encode` raise `TreeEncodeError` (a `ValueError`).
+  Normal UI input cannot produce them; M6/M7 should surface the error rather than crash.
+- **NUL characters** in names round-trip (BSON strings are length-prefixed).
