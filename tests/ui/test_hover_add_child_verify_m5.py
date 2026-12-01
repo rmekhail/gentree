@@ -398,7 +398,14 @@ def test_tab_adds_child_to_selected_and_shift_tab_does_not(
     c = window.controller
     model = c.document.model
     root = model.root_id
+    # M6: a new window starts with its root selected and in edit mode. Cancel the
+    # edit (Esc) and clear the selection (Esc) to start from "nothing selected".
+    assert window.scene.editing_node_id == root
     window.view.setFocus()
+    key(window, Qt.Key.Key_Escape)
+    assert window.scene.editing_node_id is None
+    key(window, Qt.Key.Key_Escape)
+    assert window.scene.selected_node_id() is None
     key(window, Qt.Key.Key_Tab)
     assert len(model) == 1  # nothing selected
     window.scene.select_node(root)
@@ -431,7 +438,9 @@ def test_tab_with_two_selected_does_nothing(window: MainWindow) -> None:
 
 
 # --------------------------------------------------------- M5/M6 edit boundary
-def test_typed_text_is_never_committed_in_m5(window: MainWindow, qtbot: QtBot) -> None:
+def test_typed_text_reaches_model_only_on_commit(window: MainWindow, qtbot: QtBot) -> None:
+    """M5 guard updated for M6: typing alone never mutates the model; Enter commits
+    exactly once through a RenameCommand; Esc on the next edit cancels."""
     c = window.controller
     model = c.document.model
     root = model.root_id
@@ -445,23 +454,18 @@ def test_typed_text_is_never_committed_in_m5(window: MainWindow, qtbot: QtBot) -
         )
     shown = item_of(window, new_id).text_item.toPlainText()
     assert shown == "Zo\u00eb\u0645"  # the editor really received the keys
-    assert model.node(new_id).name == ""  # but nothing reached the model
+    assert model.node(new_id).name == ""  # typing alone reaches nothing
     assert c.pipeline_runs == runs and c.undo_stack.undo_count == undo
-    # Enter / Shift+Enter / Esc are M6: none may commit in M5.
-    for k, m in (
-        (Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier),
-        (Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier),
-        (Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier),
-    ):
-        qtbot.keyClick(window.view, k, m)
-    assert model.node(new_id).name == ""
-    assert c.undo_stack.undo_count == undo
-    # Starting another edit (Add Child elsewhere) ends this one without committing
-    other = click_add(window, qtbot, root)
-    assert model.node(new_id).name == ""
-    assert item_of(window, new_id).text_item.toPlainText() == ""
-    assert not item_of(window, new_id).is_editing
-    assert window.scene.editing_node_id == other
+    qtbot.keyClick(window.view, Qt.Key.Key_Return)
+    assert model.node(new_id).name == "Zo\u00eb\u0645"
+    assert c.pipeline_runs == runs + 1 and c.undo_stack.undo_count == undo + 1
+    assert window.scene.editing_node_id is None
+    # A second edit cancelled with Esc changes nothing.
+    window.edit_node(new_id)
+    qtbot.keyClicks(window.view, "xyz")
+    qtbot.keyClick(window.view, Qt.Key.Key_Escape)
+    assert model.node(new_id).name == "Zo\u00eb\u0645"
+    assert item_of(window, new_id).text_item.toPlainText() == "Zo\u00eb\u0645"
     assert c.undo_stack.undo_count == undo + 1
 
 

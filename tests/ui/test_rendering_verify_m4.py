@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QKeyEvent, QKeySequence, QMouseEvent, QWheelEvent
+from PySide6.QtGui import QAction, QKeyEvent, QKeySequence, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsTextItem
 from pytestqt.qtbot import QtBot
 
@@ -472,21 +472,12 @@ def test_loaded_view_zoom_clamped(qtbot: QtBot, zoom: float, expected: float) ->
     assert w.view.zoom() == pytest.approx(expected)
 
 
-# --------------------------------------------------------- scope (no M6+)
-def test_no_m6_plus_features(window: MainWindow) -> None:
-    """M5 added hover/Tab/Add Child; editing semantics, autosave, undo UI and file
-    management (M6+) must still be absent."""
+# --------------------------------------------------------- scope (no M7+)
+def test_no_m7_plus_features(window: MainWindow) -> None:
+    """M5/M6 added hover, Add Child and in-place editing; autosave/persistence I/O,
+    threads, file dialogs, settings, lock files, File/Edit menus and undo/redo
+    shortcuts (M7+) must still be absent."""
     model = window.controller.document.model
-    root = model.root_id
-    v = window.view
-    v.setFocus()
-    window.scene.select_node(root)
-    for key in (Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Enter):
-        QApplication.sendEvent(
-            v, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier)
-        )
-    # F2/Enter to start editing are M6.
-    assert window.scene.editing_node_id is None
     assert len(model) == 1
     assert not window.controller.undo_stack.can_undo()
     for it in window.scene.items():
@@ -494,6 +485,7 @@ def test_no_m6_plus_features(window: MainWindow) -> None:
     banned = {
         "QThread",
         "QThreadPool",
+        "QRunnable",
         "QUndoStack",
         "QFileDialog",
         "QMessageBox",
@@ -501,18 +493,44 @@ def test_no_m6_plus_features(window: MainWindow) -> None:
         "QLockFile",
         "QStandardPaths",
         "QSaveFile",
+        "QKeySequence.StandardKey.Undo",
+        "QKeySequence.StandardKey.Redo",
+        "Ctrl+Z",
+        "Ctrl+Y",
+        "threading",
+        "concurrent.futures",
     }
     for path in [*(SRC / "ui").glob("*.py"), SRC / "controller.py", SRC / "app.py"]:
         text = path.read_text(encoding="utf-8")
         for word in banned:
             assert word not in text, f"{word} in {path.name}"
+    # No file I/O anywhere yet (autosave is M7).
+    for path in SRC.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", "")
+                where = f"{path.name}:{node.lineno} {name}"
+                assert name not in {"open", "write_bytes", "write_text", "fsync"}, where
+                if name == "replace":
+                    assert _is_str_replace(fn), where
     # Autosave (M7) is still a stub hook; persistence.py is still a placeholder.
     assert "M7" in (SRC / "controller.py").read_text(encoding="utf-8")
     persistence = ast.parse((SRC / "core" / "persistence.py").read_text(encoding="utf-8"))
     assert all(isinstance(n, ast.Expr) for n in persistence.body)
-    # No File menu / undo actions yet (M8/M9).
+    # No File/Edit menus or undo/redo actions yet (M8/M9).
     menus = [a.text().replace("&", "") for a in window.menuBar().actions()]
     assert "File" not in menus and "Edit" not in menus
+    shortcuts = {a.shortcut().toString() for a in window.findChildren(QAction)}
+    assert not shortcuts & {"Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z", "Ctrl+S", "Ctrl+O", "Ctrl+N"}
+
+
+def _is_str_replace(fn: ast.expr) -> bool:
+    """``x.replace(a, b)`` on strings is fine; ``os.replace`` is file I/O."""
+    return not (
+        isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "os"
+    )
 
 
 def test_fonts_and_colors_only_in_theme() -> None:
