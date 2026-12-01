@@ -15,11 +15,15 @@ Algorithm
 ---------
 Each subtree occupies its own horizontal band; sibling bands are separated by
 ``h_gap`` and never interleave, so boxes cannot overlap. A parent is centred
-on the midpoint of its first and last child's centres. A subtree's width is
-``max(box_w, sum(child subtree widths) + h_gap * (k - 1))`` whenever the
-parent box fits over its children's band; when a wide parent sits over an
-asymmetric children band, its box may stick out on one side and the band
-widens accordingly (keeping both the no-overlap and centring guarantees).
+on the midpoint of its first and last child's centres. The engine tracks each
+subtree's left/right extent around the node centre rather than one width. That
+equals the spec's ``subtree_w = max(box_w, sum(child subtree widths) +
+h_gap * (k - 1))`` except when a parent wider than its children's centre span
+sits over children of unequal widths: centring then makes the parent box
+overhang one side of the children's band, and the band is widened on that side
+instead of shrinking the neighbour gap below ``h_gap``. The excess is at most
+``(max_box_w - 2 * min_box_w - h_gap) / 2`` (4 units with the defaults); e.g. a
+320-wide root over leaves 140 and 150 spans 323.5 instead of 322.
 Rows are top-aligned: every row is as tall as its tallest box, and the next
 row starts ``v_gap`` below it.
 """

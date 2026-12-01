@@ -772,3 +772,25 @@ def test_load_runs_migrations(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = load_document(raw)
     assert not doc.read_only
     assert len(doc.model) == 5
+
+
+def test_dump_and_load_wide_star_are_linear() -> None:
+    """Regression: dump_document used list.index per node (O(k^2) for a wide parent)."""
+    import time
+
+    model = TreeModel()
+    root = model.root_id
+    stack = UndoStack(model)
+    for i in range(40_000):
+        stack.push(AddChildCommand(root, str(i)))
+    doc = TreeDocument(model=model)
+    start = time.perf_counter()
+    raw = dump_document(doc)
+    dumped = time.perf_counter() - start
+    assert [e["order"] for e in raw["nodes"][1:]] == list(range(40_000))
+    start = time.perf_counter()
+    back = load_document(raw)
+    loaded = time.perf_counter() - start
+    assert back.model.root.children == model.root.children
+    assert dumped < 2.0, f"dump of a 40k-child star took {dumped:.2f}s"
+    assert loaded < 3.0, f"load of a 40k-child star took {loaded:.2f}s"

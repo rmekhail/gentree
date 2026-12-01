@@ -137,9 +137,11 @@ def dump_document(doc: TreeDocument) -> FileDict:
     """
     model = doc.model
     nodes: list[dict[str, Any]] = []
-    for node in model.nodes():
+    order_of: dict[str, int] = {model.root_id: 0}
+    for node in model.nodes():  # pre-order: a parent is visited before its children
         _check_text(node.name, f"The name of node {node.id}")
-        order = 0 if node.parent_id is None else model.index_in_parent(node.id)
+        order = order_of.pop(node.id)
+        order_of.update((cid, i) for i, cid in enumerate(node.children))
         nodes.append(
             {"id": node.id, "name": node.name, "parent_id": node.parent_id, "order": order}
         )

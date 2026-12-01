@@ -210,6 +210,54 @@ def test_wide_parent_over_asymmetric_children_keeps_guarantees() -> None:
     assert band_left > a[0]
 
 
+def test_unequal_children_under_wide_parent_exceed_formula_within_bound() -> None:
+    """Regression (M3 review): documented divergence from the literal subtree_w formula.
+
+    Root 320 over leaves 140 and 150: the formula says max(320, 140 + 150 + 32) = 322,
+    but centring the root on the child-centre midpoint (158.5) makes it overhang the
+    children's band by 1.5 on the left, so the span is 323.5. The gap stays >= h_gap.
+    """
+    cfg = DEFAULT_CONFIG
+    model, ids = tree_from_parents([0, 0])
+    sizes = {ids[0]: (320.0, 56.0), ids[1]: (140.0, 56.0), ids[2]: (150.0, 56.0)}
+    r = assert_layout_properties(model, sizes)
+    root, a, b = r[ids[0]], r[ids[1]], r[ids[2]]
+    span = max(x + w for x, _, w, _ in r.values()) - min(x for x, _, _, _ in r.values())
+    assert span == pytest.approx(323.5)
+    formula = max(320.0, 140.0 + 150.0 + cfg.h_gap)
+    assert 0 < span - formula <= (cfg.max_box_w - 2 * cfg.min_box_w - cfg.h_gap) / 2
+    assert root[0] == pytest.approx(0.0)
+    assert a[0] == pytest.approx(1.5)
+    assert b[0] - (a[0] + a[2]) >= cfg.h_gap - EPS
+    assert centre_x(root) == pytest.approx((centre_x(a) + centre_x(b)) / 2)
+    assert centre_x(root) - a[0] == pytest.approx(158.5)
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    parents=st.lists(st.integers(min_value=0, max_value=10_000), max_size=30),
+    raw_sizes=st.lists(size_st, max_size=31),
+)
+def test_property_excess_over_formula_is_bounded(parents: list[int], raw_sizes: list[Size]) -> None:
+    """Each subtree's span exceeds the formula's max(w, band) by at most the documented bound."""
+    cfg = DEFAULT_CONFIG
+    model, ids = tree_from_parents(parents)
+    sizes = dict(zip(ids, raw_sizes, strict=False))
+    r = assert_layout_properties(model, sizes)
+    bound = (cfg.max_box_w - 2 * cfg.min_box_w - cfg.h_gap) / 2
+    span: dict[str, tuple[float, float]] = {}
+    for nid in reversed(list(model.iter_preorder())):
+        x, _, w, _ = r[nid]
+        lo, hi = x, x + w
+        kids = model.node(nid).children
+        for c in kids:
+            lo, hi = min(lo, span[c][0]), max(hi, span[c][1])
+        span[nid] = (lo, hi)
+        if kids:
+            band = sum(span[c][1] - span[c][0] for c in kids) + cfg.h_gap * (len(kids) - 1)
+            assert (hi - lo) - max(w, band) <= bound + EPS
+
+
 def test_tallest_box_defines_row_height() -> None:
     model, ids = tree_from_parents([0, 0, 1])
     sizes = {ids[2]: (140.0, 200.0)}

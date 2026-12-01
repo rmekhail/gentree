@@ -253,8 +253,11 @@ class TreeModel:
                         f"node {cid!r} is listed under {n.id!r} but its parent is "
                         f"{child.parent_id!r}"
                     )
+        listed: set[str] = set()
         for n in nodes.values():
-            if n.parent_id is not None and n.id not in nodes[n.parent_id].children:
+            listed.update(n.children)
+        for n in nodes.values():
+            if n.parent_id is not None and n.id not in listed:
                 raise TreeInvariantError(
                     f"node {n.id!r} is missing from its parent's children list"
                 )

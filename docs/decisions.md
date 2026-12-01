@@ -91,14 +91,29 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   should wrap text at `max_box_w - 2 * padding`. `max_box_w` lives in `LayoutConfig`.
 - **No contour compaction:** each subtree owns a horizontal band, sibling bands are `h_gap`
   apart, so boxes never overlap (simplest O(n) algorithm matching the `subtree_w` formula).
-- **Wide parent over an asymmetric subtree:** centring on the midpoint of the first/last child
-  centres can make a parent box stick out past its children's band. The engine tracks subtree
-  extents (left/right of the node centre) instead of a single width, so the band grows on that
-  side. This equals the spec's `subtree_w` formula whenever the parent box fits over its
-  children (always true with uniform widths) and keeps both the no-overlap and centring
-  guarantees otherwise.
+- **Divergence from the literal `subtree_w` formula (intended):** the engine tracks each
+  subtree's left/right extent around the node centre instead of a single width. This equals
+  `max(w, sum(subtree_w(children)) + h_gap*(k-1))` except when a parent wider than its
+  children's centre span sits over children of unequal widths. Then centring the parent on
+  the midpoint of its first/last child centres makes its box overhang one side of the
+  children's band, and the subtree grows on that side. This happens within default bounds:
+  a 320-wide root over leaves 140 and 150 spans 323.5 rather than 322 (root centre 158.5,
+  overhang 1.5 on the left). The excess is at most `(max_box_w - 2*min_box_w - h_gap)/2`
+  = 4 units with the defaults (the nearest two child centres are at least
+  `min_box_w + h_gap` apart, and any band edge is at least `min_box_w/2` from a child
+  centre). Reason: the spec's explicit guarantees (no overlap, full `h_gap` between sibling
+  subtrees, parent x = midpoint of first/last child centres) win over the width formula.
+  Honouring the literal width would force either off-centre parents or neighbour gaps
+  narrower than `h_gap`.
 - **Rows:** top-aligned. Each row is as tall as its tallest box; the next row starts `v_gap`
   below it. Nodes in a row share the same y.
 - **Implementation:** iterative (pre-order list, reversed for post-order), so deep trees
   (3,000+ levels) do not hit the recursion limit. `compute` mutates nothing; `Node.x/y/w/h`
   are left for the UI to fill.
+
+## M3 fixes
+- `TreeModel.check_invariants` checks "listed in parent's children" with a set of all
+  listed ids. This is equivalent because an earlier loop ensures every listed child points
+  back at the parent that lists it. It is O(n) instead of O(k^2) per parent.
+- `dump_document` derives `order` from `enumerate(children)` during the pre-order walk
+  instead of `list.index`, so it is O(n) for wide parents.

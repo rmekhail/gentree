@@ -638,3 +638,26 @@ def test_random_operations_preserve_invariants(ops: list[tuple[str, int, str]]) 
     for _ in range(undone):
         assert stack.redo()
     assert snapshot(model) == final
+
+
+def test_from_nodes_wide_star_is_linear() -> None:
+    """Regression: check_invariants used list membership per child (O(k^2) per parent)."""
+    import time
+
+    root = Node(id=new_node_id())
+    kids = [Node(id=new_node_id(), parent_id=root.id) for _ in range(40_000)]
+    root.children = [k.id for k in kids]
+    start = time.perf_counter()
+    model = TreeModel.from_nodes([root, *kids])
+    elapsed = time.perf_counter() - start
+    assert len(model) == 40_001
+    assert elapsed < 2.0, f"from_nodes on a 40k-child star took {elapsed:.2f}s"
+
+
+def test_check_invariants_detects_child_missing_from_parent_list() -> None:
+    model = TreeModel()
+    UndoStack(model).push(AddChildCommand(model.root_id, "a"))
+    UndoStack(model).push(AddChildCommand(model.root_id, "b"))
+    model.root.children.pop()  # corrupt on purpose
+    with pytest.raises(TreeInvariantError, match="missing from its parent"):
+        model.check_invariants()
