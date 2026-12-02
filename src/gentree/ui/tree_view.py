@@ -51,6 +51,9 @@ class TreeView(QGraphicsView):
     add_child_key = Signal()
     """Tab was pressed (add a child to the selected node)."""
 
+    view_changed_by_user = Signal()
+    """The user zoomed, panned, scrolled or fitted (not programmatic restores)."""
+
     edit_key = Signal()
     """F2 or Enter was pressed while nothing is edited (edit the selected node)."""
 
@@ -66,6 +69,8 @@ class TreeView(QGraphicsView):
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         scene.synced.connect(self._update_scene_rect)
+        for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
+            bar.actionTriggered.connect(lambda _action: self.view_changed_by_user.emit())
         self._update_scene_rect()
 
     @property
@@ -90,6 +95,7 @@ class TreeView(QGraphicsView):
         # Keep the anchor under the same viewport position.
         offset = (anchor_vp - vp_center) / target
         self.centerOn(anchor - offset)
+        self.view_changed_by_user.emit()
         return target
 
     def zoom_by(self, factor: float, anchor: QPointF | None = None) -> float:
@@ -120,6 +126,7 @@ class TreeView(QGraphicsView):
         self.scale(zoom, zoom)
         self._update_scene_rect()
         self.centerOn(content.center())
+        self.view_changed_by_user.emit()
 
     # ------------------------------------------------------------ view state
     def apply_view_state(self, state: ViewState) -> None:
@@ -227,6 +234,7 @@ class TreeView(QGraphicsView):
             h, v = self.horizontalScrollBar(), self.verticalScrollBar()
             h.setValue(h.value() - delta.x())
             v.setValue(v.value() - delta.y())
+            self.view_changed_by_user.emit()
             event.accept()
             return
         super().mouseMoveEvent(event)

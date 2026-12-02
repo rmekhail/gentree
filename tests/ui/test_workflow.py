@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QLockFile, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QFocusEvent, QKeyEvent, QKeySequence, QMouseEvent
+from PySide6.QtGui import QAction, QFocusEvent, QKeyEvent, QKeySequence, QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 from pytestqt.qtbot import QtBot
 
@@ -2184,3 +2184,97 @@ def test_case_variant_path_is_same_open_file(qtbot: QtBot, data: Path, tmp_path:
     assert w.file_path == named
     assert not w.controller.document.read_only and w.holds_lock
     assert fake(w).warnings == [] and fake(w).errors == []
+
+
+# ------------------------------------------------------------- M9 fixes
+
+
+def test_real_open_and_save_as_actions_raise_nothing(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    """Regression: QAction.triggered(bool) must not reach open_document/save_as as a path."""
+    other = tmp_path / "o.gtree"
+    write_tree(other, "O")
+    w = files_window(qtbot, data)
+    with qtbot.captureExceptions() as exceptions:
+        fake(w).open_answers.append(other)
+        w.open_action.trigger()
+        fake(w).save_answers.append(tmp_path / "copy")
+        w.save_as_action.trigger()
+    assert exceptions == []
+    assert w.file_path == tmp_path / "copy.gtree"
+    assert names(read_document(tmp_path / "copy.gtree")) == ["O"]
+
+
+def test_real_shortcuts_open_and_save_as(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    other = tmp_path / "o.gtree"
+    write_tree(other, "O")
+    w = files_window(qtbot, data)
+    press(w, Qt.Key.Key_Escape)
+    activate(qtbot, w)
+    w.view.setFocus()
+    with qtbot.captureExceptions() as exceptions:
+        fake(w).open_answers.append(other)
+        qtbot.keyClick(w.view, Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier)
+        fake(w).save_answers.append(tmp_path / "via-shortcut.gtree")
+        qtbot.keyClick(
+            w.view,
+            Qt.Key.Key_S,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+    assert exceptions == []
+    assert fake(w).open_answers == [] and fake(w).save_answers == []
+    assert w.file_path == tmp_path / "via-shortcut.gtree"
+
+
+def test_every_action_triggers_without_exceptions(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    """Audit: trigger every QAction of the window (dialogs answer 'cancel')."""
+    recent = tmp_path / "r.gtree"
+    write_tree(recent, "R")
+    w = files_window(qtbot, data)
+    w.recent.add(recent)
+    w.rebuild_recent_menu()
+    dialogs = fake(w)
+    with qtbot.captureExceptions() as exceptions:
+        for action in w.findChildren(QAction):
+            if action.isSeparator() or not action.isEnabled():
+                continue
+            dialogs.open_answers.append(None)
+            dialogs.save_answers.append(None)
+            dialogs.confirm_answers.append(False)
+            action.trigger()
+    assert exceptions == []
+
+
+def test_view_touch_tracking(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    path = tmp_path / "v.gtree"
+    doc = write_tree(path, "A", "b")
+    doc.view = ViewState(zoom=1.0, center_x=1e6, center_y=-1e6)  # unreachable centre
+    path.write_bytes(BsonCodec().encode(dump_document(doc)))
+    raw = path.read_bytes()
+    w = files_window(qtbot, data, read_document(path), path)
+    w.resize(500, 300)  # layout/clamping changes are not user changes
+    w.close()
+    assert path.read_bytes() == raw
+    # a user scroll counts
+    w2 = files_window(qtbot, data, read_document(path), path)
+    w2.view.horizontalScrollBar().triggerAction(
+        w2.view.horizontalScrollBar().SliderAction.SliderPageStepAdd
+    )
+    centre = w2.view.view_state().center_x
+    w2.close()
+    assert read_document(path).view.center_x == pytest.approx(centre, abs=1.0)
+
+
+@pytest.mark.parametrize("zoom", [9.0, 0.05])
+def test_clamped_zoom_file_untouched_on_close(
+    qtbot: QtBot, data: Path, tmp_path: Path, zoom: float
+) -> None:
+    path = tmp_path / "z.gtree"
+    doc = write_tree(path, "A")
+    doc.view = ViewState(zoom=zoom, center_x=0.0, center_y=0.0)
+    path.write_bytes(BsonCodec().encode(dump_document(doc)))
+    raw = path.read_bytes()
+    w = files_window(qtbot, data, read_document(path), path)
+    w.close()
+    assert path.read_bytes() == raw

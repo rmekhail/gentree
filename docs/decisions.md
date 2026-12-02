@@ -435,8 +435,13 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   `GENTREE_DATA_DIR` isolates it. Unknown keys are kept, an unreadable store gives the
   defaults, and write errors are only logged.
 - **Viewport saved when leaving a document:** before closing (`finish`) or switching
-  documents, if the current view differs from the one last saved (zoom by a relative
-  1e-6, centre by 1 scene unit), the document is saved once through the pipeline.
+  documents, if the **user** changed the view (zoom, pan, scroll-bar action or Fit;
+  `TreeView.view_changed_by_user`) and the view differs from the one the file holds (zoom
+  by a relative 1e-6, centre by 1 scene unit), the document is saved once through the
+  pipeline. The reference is the view *as applied* when the document was shown, recorded
+  after the stored zoom or centre has been clamped. Once something has been saved, the
+  reference is the view stamped by that save. Layout changes, window resizes and clamping
+  never count, so closing an untouched file never rewrites it (M9 fix).
   This only happens for a writable document whose file already exists (opened, reopened,
   saved before, or written by New/Save As). A view change alone never creates a file, so a
   fresh untitled window that was only panned leaves nothing behind. An unchanged view
@@ -460,3 +465,8 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   name is being edited. Releasing Space always disarms panning, and a left press while
   editing never pans, so an edit started while Space is held does not leave the view in
   pan mode.
+- **Action slots (M9 fix):** every `QAction.triggered` connection goes through a lambda
+  that drops the `checked` argument. Before this fix, `open_document(path=None)` and
+  `save_as(path=None)` received `False` as the path, which crashed in the event loop. The
+  regression tests trigger the real actions and shortcuts with
+  `qtbot.captureExceptions()`, and one test triggers every action in the window.

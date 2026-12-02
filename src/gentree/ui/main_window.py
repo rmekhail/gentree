@@ -186,7 +186,7 @@ class MainWindow(QMainWindow):
         view_menu = self.menuBar().addMenu("&View")
         self.fit_action = QAction("&Fit to Window", self)
         self.fit_action.setShortcut(QKeySequence("Ctrl+0"))
-        self.fit_action.triggered.connect(self.view.fit_all)
+        self.fit_action.triggered.connect(lambda _checked=False: self.view.fit_all())
         view_menu.addAction(self.fit_action)
         self.addAction(self.fit_action)
         self.animate_action = QAction("&Animate Changes", self)
@@ -201,6 +201,7 @@ class MainWindow(QMainWindow):
         self.scene.rename_requested.connect(self.rename_node)
         self.view.add_child_key.connect(self.add_child_to_selection)
         self.view.edit_key.connect(self.edit_selection)
+        self.view.view_changed_by_user.connect(self._on_view_touched)
 
         # The view's resize anchor is the viewport centre, so the initial centre
         # survives the window being laid out and shown.
@@ -305,18 +306,18 @@ class MainWindow(QMainWindow):
         menu = self.menuBar().addMenu("&File")
         self.new_action = QAction("&New", self)
         self.new_action.setShortcut(QKeySequence.StandardKey.New)
-        self.new_action.triggered.connect(self.new_document)
+        self.new_action.triggered.connect(lambda _checked=False: self.new_document())
         self.open_action = QAction("&Open\u2026", self)
         self.open_action.setShortcut(QKeySequence.StandardKey.Open)
-        self.open_action.triggered.connect(self.open_document)
+        self.open_action.triggered.connect(lambda _checked=False: self.open_document())
         self.recent_menu = QMenu("Open &Recent", self)
         self.recent_menu.aboutToShow.connect(self.rebuild_recent_menu)
         self.save_action = QAction("&Save", self)
         self.save_action.setShortcut(QKeySequence.StandardKey.Save)
-        self.save_action.triggered.connect(self.save)
+        self.save_action.triggered.connect(lambda _checked=False: self.save())
         self.save_as_action = QAction("Save &As\u2026", self)
         self.save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
-        self.save_as_action.triggered.connect(self.save_as)
+        self.save_as_action.triggered.connect(lambda _checked=False: self.save_as())
         menu.addAction(self.new_action)
         menu.addAction(self.open_action)
         menu.addMenu(self.recent_menu)
@@ -340,7 +341,7 @@ class MainWindow(QMainWindow):
             self.recent_menu.addSeparator()
         clear = self.recent_menu.addAction("Clear List")
         clear.setEnabled(bool(paths))
-        clear.triggered.connect(self._clear_recent)
+        clear.triggered.connect(lambda _checked=False: self._clear_recent())
 
     def _clear_recent(self) -> None:
         self.recent.clear()
@@ -558,12 +559,12 @@ class MainWindow(QMainWindow):
         menu = self.menuBar().addMenu("&Edit")
         self.undo_action = QAction("&Undo", self)
         self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
-        self.undo_action.triggered.connect(self.undo)
+        self.undo_action.triggered.connect(lambda _checked=False: self.undo())
         self.redo_action = QAction("&Redo", self)
         self.redo_action.setShortcuts(
             [QKeySequence("Ctrl+Shift+Z"), QKeySequence(REDO_ALT_SHORTCUT)]
         )
-        self.redo_action.triggered.connect(self.redo)
+        self.redo_action.triggered.connect(lambda _checked=False: self.redo())
         menu.addAction(self.undo_action)
         menu.addAction(self.redo_action)
         self.addAction(self.undo_action)
@@ -617,7 +618,9 @@ class MainWindow(QMainWindow):
             service.flush()
             if service.saves_written == 0:
                 return False
-        if not views_differ(doc.view, self.view.view_state()):
+        if not self._view_touched:
+            return False  # only user zoom/pan/fit counts, never layout or clamping
+        if not views_differ(self._reference_view(), self.view.view_state()):
             return False
         return self.controller.save_now()
 
@@ -626,3 +629,21 @@ class MainWindow(QMainWindow):
             self.view.apply_view_state(self.controller.document.view)
         else:
             self.view.centerOn(self.scene.content_rect().center())
+        self._record_view_baseline()
+
+    def _record_view_baseline(self) -> None:
+        """Remember the view as actually applied (a stored zoom/centre may have been
+        clamped), so an untouched document is never rewritten on close."""
+        self._view_baseline = self.view.view_state()
+        self._baseline_modified = self.controller.document.modified
+        self._view_touched = False
+
+    def _on_view_touched(self) -> None:
+        self._view_touched = True
+
+    def _reference_view(self) -> ViewState:
+        """The view the file on disk corresponds to."""
+        doc = self.controller.document
+        if doc.modified != self._baseline_modified:
+            return doc.view  # saved since: stamped from the real view at that save
+        return self._view_baseline
