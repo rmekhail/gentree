@@ -472,11 +472,11 @@ def test_loaded_view_zoom_clamped(qtbot: QtBot, zoom: float, expected: float) ->
     assert w.view.zoom() == pytest.approx(expected)
 
 
-# --------------------------------------------------------- scope (no M8+)
-def test_no_m8_plus_features(window: MainWindow) -> None:
-    """M7 added autosave (worker thread and file I/O in core/persistence.py, the
-    untitled path via QStandardPaths in app.py). File management (M8) and
-    undo/redo UI, animation toggle (M9) must still be absent."""
+# --------------------------------------------------------- scope (no M9+)
+def test_no_m9_plus_features(window: MainWindow) -> None:
+    """M8 added file management (dialogs, lock files, recent files, File menu).
+    Undo/redo UI and the animation toggle (M9) must still be absent; threads and
+    raw file I/O stay confined to core/persistence.py."""
     model = window.controller.document.model
     assert len(model) == 1
     assert not window.controller.undo_stack.can_undo()
@@ -484,35 +484,18 @@ def test_no_m8_plus_features(window: MainWindow) -> None:
         assert not (it.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
     banned = {
         "QUndoStack",
-        "QFileDialog",
-        "QMessageBox",
+        "QUndoCommand",
         "QSettings",
-        "QLockFile",
         "QKeySequence.StandardKey.Undo",
         "QKeySequence.StandardKey.Redo",
-        "QKeySequence.StandardKey.Open",
-        "QKeySequence.StandardKey.Save",
-        "QKeySequence.StandardKey.SaveAs",
-        "QKeySequence.StandardKey.New",
         "Ctrl+Z",
         "Ctrl+Y",
-        "Ctrl+O",
-        "Ctrl+S",
-        "Ctrl+N",
-        "Save As",
-        "Save &As",
-        "&Open",
-        "recent_file",
-        "recent file",
-        "Recent File",
-        "RecentFile",
-        ".lock",
+        "Ctrl+Shift+Z",
     }
     for path in SRC.rglob("*.py"):
         text = path.read_text(encoding="utf-8")
         for word in banned:
             assert word not in text, f"{word} in {path.name}"
-    # Threads and file I/O are confined to core/persistence.py (the autosave service).
     for path in [*(SRC / "ui").glob("*.py"), SRC / "controller.py", SRC / "app.py"]:
         text = path.read_text(encoding="utf-8")
         for word in ("QThread", "QRunnable", "threading", "concurrent.futures", "QSaveFile"):
@@ -526,7 +509,18 @@ def test_no_m8_plus_features(window: MainWindow) -> None:
                 fn = node.func
                 name = fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", "")
                 where = f"{path.name}:{node.lineno} {name}"
-                assert name not in {"open", "write_bytes", "write_text", "fsync"}, where
+                assert name not in {
+                    "open",
+                    "write_bytes",
+                    "write_text",
+                    "read_bytes",
+                    "read_text",
+                    "fsync",
+                    "unlink",
+                    "mkdir",
+                }, where
+                if name in {"remove", "rename", "unlink", "rmdir"}:
+                    assert _is_str_replace(fn), where  # i.e. not os.<name>
                 if name == "replace":
                     assert _is_str_replace(fn), where
     # No animation toggle yet (M9): nothing outside TreeScene sets animations_enabled.
@@ -534,18 +528,18 @@ def test_no_m8_plus_features(window: MainWindow) -> None:
         if path.name == "tree_scene.py":
             continue
         assert "animations_enabled" not in path.read_text(encoding="utf-8"), path.name
-    # No File/Edit menus or file/undo actions yet (M8/M9).
+    # No Edit menu, no undo/redo/animation actions yet (M9).
     menus = [a.text().replace("&", "") for a in window.menuBar().actions()]
-    assert "File" not in menus and "Edit" not in menus
+    assert "Edit" not in menus
     shortcuts = {a.shortcut().toString() for a in window.findChildren(QAction)}
-    assert not shortcuts & {"Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z", "Ctrl+S", "Ctrl+O", "Ctrl+N"}
+    assert not shortcuts & {"Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z"}
     labels = {a.text().replace("&", "").lower() for a in window.findChildren(QAction)}
-    for word in ("open", "save as", "new", "undo", "redo", "recent", "animat"):
+    for word in ("undo", "redo", "animat"):
         assert not any(word in label for label in labels), word
 
 
 def _is_str_replace(fn: ast.expr) -> bool:
-    """``x.replace(a, b)`` on strings is fine; ``os.replace`` is file I/O."""
+    """``x.replace(a, b)`` (and other non-``os`` calls) are fine; ``os.<fn>`` is file I/O."""
     return not (
         isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "os"
     )
