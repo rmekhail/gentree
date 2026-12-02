@@ -134,9 +134,26 @@ def model_names(w: MainWindow) -> list[str]:
     return sorted(n.name for n in w.controller.document.model.nodes())
 
 
+def key_event_args(ch: str) -> tuple[int, Qt.KeyboardModifier]:
+    """The real key code (and Shift) a keyboard sends for ``ch``.
+
+    Printable ASCII has a Qt key code (letters use the upper-case code, Space is
+    Key_Space); other characters (RTL, CJK, combining marks...) are sent as
+    text-only events (key 0), as an input method would.
+    """
+    if len(ch) == 1 and " " <= ch <= "~":
+        shift = ch.isalpha() and ch.isupper()
+        mods = Qt.KeyboardModifier.ShiftModifier if shift else NOMOD
+        return ord(ch.upper()), mods
+    return 0, NOMOD
+
+
 def type_text(w: MainWindow, text: str) -> None:
+    """Type ``text`` into the focused editor with real press/release key events."""
     for ch in text:
-        QApplication.sendEvent(w.view, QKeyEvent(QEvent.Type.KeyPress, 0, NOMOD, ch))
+        key, mods = key_event_args(ch)
+        QApplication.sendEvent(w.view, QKeyEvent(QEvent.Type.KeyPress, key, mods, ch))
+        QApplication.sendEvent(w.view, QKeyEvent(QEvent.Type.KeyRelease, key, mods, ch))
 
 
 def flush(w: MainWindow) -> None:

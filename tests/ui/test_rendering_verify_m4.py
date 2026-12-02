@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QAction, QKeyEvent, QKeySequence, QMouseEvent, QWheelEvent
+from PySide6.QtGui import QKeyEvent, QKeySequence, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsTextItem
 from pytestqt.qtbot import QtBot
 
@@ -397,6 +397,9 @@ def test_ctrl_wheel_zoom_clamped_both_ends(window: MainWindow) -> None:
 
 
 def test_pan_middle_and_space_drag_do_not_touch_model(window: MainWindow) -> None:
+    # Since M6 a new window's root starts in edit mode, where Space types a space
+    # (Space-key fix); Space+drag pans only when nothing is being edited.
+    window.scene.end_edit()
     ids = build_tree(window.controller, 30, ["wide name " * 3])
     v = window.view
     v.set_zoom(2.0)
@@ -472,30 +475,27 @@ def test_loaded_view_zoom_clamped(qtbot: QtBot, zoom: float, expected: float) ->
     assert w.view.zoom() == pytest.approx(expected)
 
 
-# --------------------------------------------------------- scope (no M9+)
-def test_no_m9_plus_features(window: MainWindow) -> None:
-    """M8 added file management (dialogs, lock files, recent files, File menu).
-    Undo/redo UI and the animation toggle (M9) must still be absent; threads and
-    raw file I/O stay confined to core/persistence.py."""
+# --------------------------------------------------------- scope (no M10+)
+ROOT_DIR = SRC.parents[1]
+
+
+def test_no_m10_plus_features(window: MainWindow) -> None:
+    """M9 added undo/redo UI, the animation toggle and preferences. Still banned:
+    Qt's own undo framework and QSettings (history and settings are Qt-free/JSON),
+    threads and raw file I/O outside core/persistence.py, packaging (M10) and
+    out-of-scope genealogy features."""
     model = window.controller.document.model
     assert len(model) == 1
-    assert not window.controller.undo_stack.can_undo()
     for it in window.scene.items():
         assert not (it.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
-    banned = {
-        "QUndoStack",
-        "QUndoCommand",
-        "QSettings",
-        "QKeySequence.StandardKey.Undo",
-        "QKeySequence.StandardKey.Redo",
-        "Ctrl+Z",
-        "Ctrl+Y",
-        "Ctrl+Shift+Z",
-    }
+    banned = {"QUndoStack", "QUndoCommand", "QUndoGroup", "QSettings", "QPrinter", "QPrintDialog"}
     for path in SRC.rglob("*.py"):
         text = path.read_text(encoding="utf-8")
         for word in banned:
             assert word not in text, f"{word} in {path.name}"
+        low = text.lower()
+        for word in ("gedcom", "spouse", "photo", "birth", "marriage"):
+            assert word not in low, f"out-of-scope '{word}' in {path.name}"
     for path in [*(SRC / "ui").glob("*.py"), SRC / "controller.py", SRC / "app.py"]:
         text = path.read_text(encoding="utf-8")
         for word in ("QThread", "QRunnable", "threading", "concurrent.futures", "QSaveFile"):
@@ -519,23 +519,16 @@ def test_no_m9_plus_features(window: MainWindow) -> None:
                     "unlink",
                     "mkdir",
                 }, where
-                if name in {"remove", "rename", "unlink", "rmdir"}:
+                if name in {"remove", "rename", "unlink", "rmdir", "replace"}:
                     assert _is_str_replace(fn), where  # i.e. not os.<name>
-                if name == "replace":
-                    assert _is_str_replace(fn), where
-    # No animation toggle yet (M9): nothing outside TreeScene sets animations_enabled.
+    # Animation toggle lives only in TreeScene (state) and MainWindow (the View action).
     for path in SRC.rglob("*.py"):
-        if path.name == "tree_scene.py":
+        if path.name in {"tree_scene.py", "main_window.py"}:
             continue
         assert "animations_enabled" not in path.read_text(encoding="utf-8"), path.name
-    # No Edit menu, no undo/redo/animation actions yet (M9).
-    menus = [a.text().replace("&", "") for a in window.menuBar().actions()]
-    assert "Edit" not in menus
-    shortcuts = {a.shortcut().toString() for a in window.findChildren(QAction)}
-    assert not shortcuts & {"Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z"}
-    labels = {a.text().replace("&", "").lower() for a in window.findChildren(QAction)}
-    for word in ("undo", "redo", "animat"):
-        assert not any(word in label for label in labels), word
+    # Packaging is M10 (optional PyInstaller spec).
+    assert not list(ROOT_DIR.glob("*.spec"))
+    assert "pyinstaller" not in (ROOT_DIR / "pyproject.toml").read_text(encoding="utf-8").lower()
 
 
 def _is_str_replace(fn: ast.expr) -> bool:
