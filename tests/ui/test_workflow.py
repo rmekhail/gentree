@@ -1171,7 +1171,8 @@ def test_status_indicator_saving_saved_failed(
 
 
 def test_status_shows_saving(saving_window: MainWindow) -> None:
-    saving_window._on_save_event(SaveEvent(SaveState.SAVING, Path("x")))
+    path = service_of(saving_window).path
+    saving_window._on_save_event(SaveEvent(SaveState.SAVING, path))
     assert saving_window.save_status.text() == "Saving…"
 
 
@@ -1697,3 +1698,90 @@ def test_close_releases_lock(qtbot: QtBot, data: Path) -> None:
     assert lock_file.exists()
     w.close()
     assert not lock_file.exists()
+
+
+# ------------------------------------------------------------- M8 fixes
+
+
+def test_stale_status_event_from_other_service_is_ignored(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    w._on_save_event(SaveEvent(SaveState.FAILED, data / "elsewhere.gtree", "old failure"))
+    assert w.save_status.text() != "Save failed"
+    service = w.controller.autosave
+    assert service is not None
+    w._on_save_event(SaveEvent(SaveState.FAILED, service.path, "mine"))
+    assert w.save_status.text() == "Save failed"
+
+
+def test_failed_save_of_old_document_reported_on_switch(
+    qtbot: QtBot, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: A's failed final save must not mark B failed, but must be told."""
+    from gentree.core import persistence
+
+    a, b = tmp_path / "a.gtree", tmp_path / "b.gtree"
+    write_tree(a, "A")
+    write_tree(b, "B")
+    monkeypatch.setattr(
+        main_window_module, "AutosaveService", partial(AutosaveService, sleep=lambda _s: None)
+    )
+    w = files_window(qtbot, data, read_document(a), a)
+    real = persistence.atomic_write
+
+    def refuse_a(path: Path, payload: bytes) -> None:
+        if path == a:
+            raise PermissionError("read-only folder")
+        real(path, payload)
+
+    monkeypatch.setattr(persistence, "atomic_write", refuse_a)
+    w.controller.push(AddChildCommand(w.controller.document.model.root_id, "x"))
+    assert w.open_document(b)
+    qtbot.wait(50)  # deliver A's queued status events
+    assert w.save_status.text() != "Save failed"
+    assert w.last_switch_problem is not None and "a.gtree" in w.last_switch_problem
+    assert "a.gtree" in w.statusBar().currentMessage()
+    w.controller.push(AddChildCommand(w.controller.document.model.root_id, "y"))
+    qtbot.waitUntil(lambda: w.save_status.text() == "Saved", timeout=3000)
+
+
+def test_successful_switch_reports_nothing(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    b = tmp_path / "b.gtree"
+    write_tree(b, "B")
+    w = files_window(qtbot, data)
+    type_text(w, "ok")
+    assert w.open_document(b)
+    assert w.last_switch_problem is None
+
+
+def test_save_as_onto_untitled_path_is_refused_once(qtbot: QtBot, data: Path) -> None:
+    """Regression: no save()/save_as() ping-pong (dialog loop)."""
+    w = files_window(qtbot, data)
+    type_text(w, "x")
+    fake(w).save_answers.extend([data / "untitled.gtree"] * 3)
+    assert not w.save_as()
+    assert len(fake(w).save_answers) == 2  # exactly one dialog
+    assert "different location" in fake(w).errors[-1]
+    assert w.is_untitled and w.holds_lock
+    assert not w.save()  # Ctrl+S on untitled: one dialog again, refused again
+    assert len(fake(w).save_answers) == 1
+
+
+def test_read_only_save_onto_own_path_is_refused_once(qtbot: QtBot, data: Path) -> None:
+    first = files_window(qtbot, data)
+    second = files_window(qtbot, data)
+    assert second.controller.document.read_only
+    fake(second).save_answers.extend([data / "untitled.gtree"] * 3)
+    assert not second.save()
+    assert len(fake(second).save_answers) == 2
+    assert fake(second).errors
+    first.close()
+
+
+def test_save_as_onto_own_named_path_writes_now(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    named = tmp_path / "n.gtree"
+    write_tree(named, "N")
+    w = files_window(qtbot, data, read_document(named), named)
+    w.controller.rename(w.controller.document.model.root_id, "N2")
+    assert w.save_as(named)
+    assert fake(w).errors == [] and fake(w).save_answers == []
+    assert names(read_document(named)) == ["N2"]

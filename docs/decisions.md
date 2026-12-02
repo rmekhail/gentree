@@ -395,3 +395,15 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   logged, never raised. Only named files are listed (never the untitled file).
 - **Dialogs:** all modal dialogs go through a `FileDialogs` object (`QFileDialog` and
   `QMessageBox` by default). Tests inject a scripted fake, so no real dialog is ever shown.
+- **Stale save status (M8 fix):** the status indicator ignores `SaveEvent`s whose path is
+  not the current autosave service's path. Events from a previous document's service that
+  were still queued after a switch therefore no longer mark the new document as failed.
+  When a switch's final flush of the old document fails or times out, the problem is
+  reported once, naming the old file, as a 15 s status-bar message (also kept in
+  `MainWindow.last_switch_problem`). The new document's indicator starts clean.
+- **Save As onto the current path (M8 fix):** `save_as` never calls `save()` or `save_as()`
+  again, so one user action shows at most one dialog. If the chosen path is the current
+  file: a writable named tree is written immediately. The untitled file is refused ("That
+  is where untitled trees are kept. Choose a different location."). A read-only tree's own
+  path is refused as well. `save()` on an untitled or read-only tree still opens Save As
+  exactly once.

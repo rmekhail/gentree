@@ -51,6 +51,7 @@ READ_ONLY_LOCKED: Final = "Read-only: this tree is open in another Gentree windo
 READ_ONLY_NEWER: Final = "Read-only: this tree was made by a newer version of Gentree"
 READ_ONLY_NO_ACCESS: Final = "Read-only: this folder cannot be written to"
 READ_ONLY_TITLE_SUFFIX: Final = " [Read-only]"
+OLD_SAVE_PROBLEM_MESSAGE_MS: Final = 15000
 
 
 class FileDialogs:
@@ -145,6 +146,7 @@ class MainWindow(QMainWindow):
         self.dialogs = dialogs if dialogs is not None else FileDialogs()
         self.file_path: Path | None = None
         self.read_only_reason: str | None = None
+        self.last_switch_problem: str | None = None
         self._lock: QLockFile | None = None
         self.scene = TreeScene(parent=self)
         self.view = TreeView(self.scene, self)
@@ -232,6 +234,9 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- autosave
     def _on_save_event(self, event: SaveEvent) -> None:
+        service = self.controller.autosave if hasattr(self, "controller") else None
+        if service is None or event.path != service.path:
+            return  # a late event from a previous document's service
         if event.state == SaveState.SAVED:
             self._save_failed = False
             self.save_status.setText(STATUS_SAVED)
@@ -357,7 +362,9 @@ class MainWindow(QMainWindow):
     def _switch_to(self, doc: TreeDocument, path: Path | None, fresh: bool) -> None:
         """Show ``doc`` (stored at ``path``): commit, flush, unlock, then attach."""
         self.scene.commit_edit()
-        self.controller.shutdown()  # flush the old document's autosave
+        old_service = self.controller.autosave
+        flushed = self.controller.shutdown()  # flush the old document's autosave
+        old_problem = self._final_save_problem(old_service, flushed)
         self._release_lock()
         service = self._prepare(doc, path)
         self.scene.clearSelection()
@@ -366,6 +373,23 @@ class MainWindow(QMainWindow):
         self._apply_initial_view()
         if fresh:
             self.edit_node(doc.model.root_id)
+        if old_problem is not None:
+            # The new document's indicator starts clean, so say it explicitly.
+            self.statusBar().showMessage(old_problem, OLD_SAVE_PROBLEM_MESSAGE_MS)
+            self.last_switch_problem = old_problem
+
+    @staticmethod
+    def _final_save_problem(service: AutosaveService | None, flushed: bool) -> str | None:
+        """A message if the last save of a document being left did not succeed."""
+        if service is None:
+            return None
+        name = service.path.name
+        if not flushed:
+            return f"{name} may not be fully saved: saving did not finish in time"
+        event = service.last_event
+        if event is not None and event.state == SaveState.FAILED:
+            return f"Could not save {name}: {event.error}"
+        return None
 
     def _is_blank(self) -> bool:
         model = self.controller.document.model
@@ -428,6 +452,10 @@ class MainWindow(QMainWindow):
         if self.is_untitled or self.controller.document.read_only:
             return self.save_as()
         self.scene.commit_edit()
+        return self._write_now()
+
+    def _write_now(self) -> bool:
+        """Write the current (writable, named) document now and confirm."""
         ok = self.controller.save_now()
         if ok:
             self.statusBar().showMessage("All changes saved", NAME_ERROR_MESSAGE_MS)
@@ -454,7 +482,22 @@ class MainWindow(QMainWindow):
         self.scene.commit_edit()
         doc = self.controller.document
         if self.file_path is not None and path.resolve() == self.file_path.resolve():
-            return self.save()
+            # Never re-enter save()/save_as(): at most one dialog per user action.
+            if self.is_untitled:
+                self.dialogs.error(
+                    self,
+                    "Save As",
+                    "That is where untitled trees are kept. Choose a different location.",
+                )
+                return False
+            if doc.read_only:
+                self.dialogs.error(
+                    self,
+                    "Save As",
+                    f"{path.name} is read-only here. Choose a different location.",
+                )
+                return False
+            return self._write_now()
         lock, reason = try_lock(path)
         if lock is None:
             self.dialogs.error(self, "Save As", f"Cannot save to {path.name}. {reason}.")
