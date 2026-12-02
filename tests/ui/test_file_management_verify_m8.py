@@ -566,3 +566,115 @@ def test_recent_menu_lists_and_opens(qtbot: QtBot, data: Path, tmp_path: Path) -
     entries = [act for act in w.recent_menu.actions() if act.data()]
     assert [Path(act.data()) for act in entries] == [a]
     assert (data / "recent.json").exists()
+
+
+# ----------------------------------------------- re-verification of M8 fixes
+def _failing_writes_for(monkeypatch: pytest.MonkeyPatch, bad: Path) -> None:
+    real = persistence.atomic_write
+
+    def refuse(path: Path, payload: bytes) -> None:
+        if path == bad:
+            raise PermissionError("read-only folder")
+        real(path, payload)
+
+    monkeypatch.setattr(persistence, "atomic_write", refuse)
+    monkeypatch.setattr(persistence.time, "sleep", lambda s: None)
+
+
+def test_rapid_switches_after_failure_never_blame_new_docs(
+    qtbot: QtBot, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, c = (tmp_path / f"{n}.gtree" for n in "abc")
+    for p in (a, b, c):
+        write_tree(p, p.stem.upper())
+    w = win(qtbot, data, read_document(a), a)
+    _failing_writes_for(monkeypatch, a)
+    w.controller.push(AddChildCommand(w.controller.document.model.root_id, "x"))
+    assert w.open_document(b)
+    assert w.open_document(c)  # no event-loop turn in between: A's events still queued
+    qtbot.wait(100)
+    assert w.save_status.text() != STATUS_FAILED
+    assert w.last_switch_problem is not None and "a.gtree" in w.last_switch_problem
+    assert "b.gtree" not in (w.last_switch_problem or "")
+    # back to A in a later turn: the new A session starts clean
+    assert w.open_document(a)
+    qtbot.wait(100)
+    assert w.save_status.text() != STATUS_FAILED
+    w.controller.push(AddChildCommand(w.controller.document.model.root_id, "x2"))
+    qtbot.waitUntil(lambda: w.save_status.text() == STATUS_FAILED, timeout=3000)  # real one
+    assert "a.gtree" in w.save_status.toolTip() or "read-only" in w.save_status.toolTip()
+
+
+def test_failure_then_save_as_ends_saved_at_new_path(
+    qtbot: QtBot, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = tmp_path / "a.gtree"
+    write_tree(a, "A")
+    w = win(qtbot, data, read_document(a), a)
+    _failing_writes_for(monkeypatch, a)
+    w.controller.push(AddChildCommand(w.controller.document.model.root_id, "x"))
+    qtbot.waitUntil(lambda: w.save_status.text() == STATUS_FAILED, timeout=3000)
+    d = tmp_path / "d.gtree"
+    assert w.save_as(d)
+    qtbot.wait(100)
+    assert w.save_status.text() == STATUS_SAVED
+    assert names_in(d) == ["A", "x"]
+    assert w.file_path == d and lock_free(a) and not lock_free(d)
+
+
+@pytest.mark.parametrize("spelling", ["symlink", "relative", "dotted"])
+def test_save_as_current_named_file_any_spelling_writes_now(
+    qtbot: QtBot, data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    named = tmp_path / "n.gtree"
+    write_tree(named, "N")
+    w = win(qtbot, data, read_document(named), named)
+    w.controller.push(AddChildCommand(w.controller.document.model.root_id, "k"))
+    if spelling == "symlink":
+        target = tmp_path / "link.gtree"
+        target.symlink_to(named)
+    elif spelling == "relative":
+        monkeypatch.chdir(tmp_path)
+        target = Path("n.gtree")
+    else:
+        target = tmp_path / "sub" / ".." / "n.gtree"
+        (tmp_path / "sub").mkdir()
+    assert w.save_as(target)
+    assert dlg(w).errors == [] and dlg(w).save_prompts == 0
+    assert names_in(named) == ["N", "k"]
+    assert w.file_path == named and w.holds_lock
+    if spelling == "symlink":
+        assert target.is_symlink()  # not replaced by a regular file
+
+
+def test_save_as_symlink_to_untitled_refused_once(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w = win(qtbot, data)
+    type_text(w, "u")
+    link = tmp_path / "alias.gtree"
+    link.symlink_to(data / "untitled.gtree")
+    dlg(w).save_answers.extend([link] * 3)
+    assert not w.save_as()
+    assert dlg(w).save_prompts == 1 and dlg(w).errors
+    assert w.is_untitled and w.holds_lock
+    flush(w)
+    assert names_in(data / "untitled.gtree") == ["u"]
+    assert link.is_symlink()
+
+
+def test_save_as_case_variant_of_current_file_is_safe(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    """On a case-insensitive file system 'N.GTREE' is the open file: whatever the app
+    does, it must not lose data, loop, or leave a second lock behind."""
+    named = tmp_path / "n.gtree"
+    write_tree(named, "N")
+    w = win(qtbot, data, read_document(named), named)
+    w.controller.push(AddChildCommand(w.controller.document.model.root_id, "k"))
+    dlg(w).save_answers.extend([tmp_path / "N.GTREE"] * 3)
+    w.save_as()
+    assert dlg(w).save_prompts == 1
+    flush(w)
+    assert names_in(named) == ["N", "k"]
+    assert w.holds_lock
+    w.close()
+    assert lock_free(named)
