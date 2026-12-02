@@ -10,3 +10,4 @@ __pycache__/
 *.gtree.bak
 *.tmp
 testsave.gtree
+.claude/worktrees/
