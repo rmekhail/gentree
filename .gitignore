@@ -6,3 +6,6 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 .hypothesis/
+*.lock
+*.gtree.bak
+*.tmp
