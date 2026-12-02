@@ -661,3 +661,37 @@ def test_check_invariants_detects_child_missing_from_parent_list() -> None:
     model.root.children.pop()  # corrupt on purpose
     with pytest.raises(TreeInvariantError, match="missing from its parent"):
         model.check_invariants()
+
+
+# ------------------------------------------------------------- M9: history events
+def test_undo_stack_changed_event() -> None:
+    from gentree.core.commands import AddChildCommand, RenameCommand, UndoStack
+    from gentree.core.model import TreeModel
+
+    model = TreeModel()
+    stack = UndoStack(model)
+    seen: list[tuple[int, int]] = []
+    stack.changed.connect(lambda s: seen.append((s.undo_count, s.redo_count)))
+    cmd = AddChildCommand(model.root_id, "a")
+    assert stack.push(cmd)
+    assert not stack.push(RenameCommand(cmd.node_id, "a"))  # no-op: no event
+    assert stack.undo()
+    assert stack.redo()
+    assert not stack.redo()  # nothing to redo: no event
+    stack.clear()
+    assert seen == [(1, 0), (0, 1), (1, 0), (0, 0)]
+
+
+def test_undo_stack_changed_not_emitted_on_failure() -> None:
+    import pytest as _pytest
+
+    from gentree.core.commands import AddChildCommand, UndoStack
+    from gentree.core.model import TreeModel
+
+    model = TreeModel()
+    stack = UndoStack(model)
+    seen: list[object] = []
+    stack.changed.connect(seen.append)
+    with _pytest.raises(Exception):  # noqa: B017 - any failure from an invalid parent
+        stack.push(AddChildCommand("missing-parent"))
+    assert seen == []

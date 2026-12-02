@@ -23,6 +23,7 @@ from gentree.core.commands import AddChildCommand, RenameCommand, UndoStack
 from gentree.core.layout import clamp_size, compute
 from gentree.core.persistence import (
     AutosaveService,
+    Preferences,
     RecentFiles,
     SaveEvent,
     SaveState,
@@ -1785,3 +1786,276 @@ def test_save_as_onto_own_named_path_writes_now(qtbot: QtBot, data: Path, tmp_pa
     assert w.save_as(named)
     assert fake(w).errors == [] and fake(w).save_answers == []
     assert names(read_document(named)) == ["N2"]
+
+
+# --------------------------------------------------------------------- M9
+
+
+def test_edit_menu_and_all_shortcuts(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    menus = [a.text().replace("&", "") for a in w.menuBar().actions()]
+    assert menus == ["File", "Edit", "View"]
+    assert w.undo_action.shortcut() == QKeySequence(QKeySequence.StandardKey.Undo)
+    assert w.redo_action.shortcuts() == [QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")]
+    expected = {
+        w.new_action: "Ctrl+N",
+        w.open_action: "Ctrl+O",
+        w.save_action: "Ctrl+S",
+        w.save_as_action: "Ctrl+Shift+S",
+        w.undo_action: "Ctrl+Z",
+        w.redo_action: "Ctrl+Shift+Z",
+        w.fit_action: "Ctrl+0",
+    }
+    for action, keys in expected.items():
+        assert action.shortcut() == QKeySequence(keys), action.text()
+        assert action in w.actions()  # window-wide shortcut
+    assert w.animate_action.isCheckable() and w.animate_action.isChecked()
+
+
+def test_undo_redo_actions_state_and_text(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    # editing without changes: nothing to undo
+    assert w.scene.editing_node_id is not None
+    assert not w.undo_action.isEnabled() and not w.redo_action.isEnabled()
+    assert w.undo_action.text() == "&Undo"
+    type_text(w, "Root")
+    # a changed name being edited: Undo (revert the typing) is available
+    assert w.undo_action.isEnabled() and w.undo_action.text() == "&Undo Rename"
+    press(w, Qt.Key.Key_Return)
+    assert w.undo_action.isEnabled() and w.undo_action.text() == "&Undo Rename"
+    w.add_child(w.controller.document.model.root_id)
+    assert w.undo_action.text() == "&Undo Add Child"
+    w.undo_action.trigger()  # commits the (unchanged) edit, undoes Add Child
+    assert w.redo_action.isEnabled() and w.redo_action.text() == "&Redo Add Child"
+    assert w.undo_action.text() == "&Undo Rename"
+    w.undo_action.trigger()
+    assert not w.undo_action.isEnabled() and w.undo_action.text() == "&Undo"
+    w.redo_action.trigger()
+    w.redo_action.trigger()
+    assert not w.redo_action.isEnabled()
+    assert len(w.controller.document.model) == 2
+    # a new action clears redo
+    w.undo_action.trigger()
+    w.controller.rename(w.controller.document.model.root_id, "Other")
+    assert not w.redo_action.isEnabled()
+
+
+def test_undo_redo_through_pipeline_file_equals_model(saving_window: MainWindow) -> None:
+    w = saving_window
+    type_text(w, "Adam")
+    press(w, Qt.Key.Key_Tab)
+    type_text(w, "Seth שת")
+    press(w, Qt.Key.Key_Tab)
+    type_text(w, "Enosh")
+    press(w, Qt.Key.Key_Return)
+    states = [structure(w.controller.document)]
+    runs = w.controller.pipeline_runs
+    while w.undo_action.isEnabled():
+        w.undo_action.trigger()
+        assert structure(saved_doc(w)) == structure(w.controller.document)
+        states.append(structure(w.controller.document))
+    assert w.controller.pipeline_runs == runs + 5  # one pipeline run per undo
+    assert_scene_matches_model(w.controller)
+    while w.redo_action.isEnabled():
+        w.redo_action.trigger()
+        assert structure(saved_doc(w)) == structure(w.controller.document)
+    assert structure(w.controller.document) == states[0]
+    assert_scene_matches_model(w.controller)
+
+
+def activate(qtbot: QtBot, w: MainWindow) -> None:
+    """Window shortcuts only fire in the active window (offscreen too)."""
+    w.activateWindow()
+    qtbot.waitUntil(w.isActiveWindow, timeout=3000)
+
+
+def test_keyboard_undo_redo(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    model = w.controller.document.model
+    type_text(w, "R")
+    press(w, Qt.Key.Key_Return)
+    w.add_child(model.root_id)
+    press(w, Qt.Key.Key_Escape)  # leave the new child's editor
+    activate(qtbot, w)
+    w.view.setFocus()
+    qtbot.keyClick(w.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert len(model) == 1
+    qtbot.keyClick(
+        w.view,
+        Qt.Key.Key_Z,
+        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+    )
+    assert len(model) == 2
+    qtbot.keyClick(w.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    qtbot.keyClick(w.view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+    assert len(model) == 2
+
+
+def test_undo_while_editing_commits_first(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    model = w.controller.document.model
+    root = model.root_id
+    activate(qtbot, w)
+    type_text(w, "Typed")
+    assert w.scene.editing_node_id == root
+    # Ctrl+Z reaches the window's Undo (not the text editor's own undo)
+    qtbot.keyClick(w.view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert w.scene.editing_node_id is None
+    assert model.node(root).name == ""  # the committed rename was undone
+    assert w.redo_action.text() == "&Redo Rename"
+    w.redo_action.trigger()
+    assert model.node(root).name == "Typed"
+    assert item(w, root).label == "Typed"
+
+
+def test_redo_shortcut_while_editing_commits_first(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    model = w.controller.document.model
+    c = AddChildCommand(model.root_id, "kid")
+    w.controller.push(c)
+    w.undo()
+    activate(qtbot, w)
+    w.edit_node(model.root_id)
+    type_text(w, "Root")
+    qtbot.keyClick(w.view, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+    # the commit cleared redo; the name is kept, nothing crashed
+    assert model.node(model.root_id).name == "Root"
+    assert w.scene.editing_node_id is None
+    assert c.node_id not in model
+
+
+def test_undo_cap_200_through_ui(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    w.set_animations_enabled(False)
+    root = w.controller.document.model.root_id
+    press(w, Qt.Key.Key_Escape)
+    for _ in range(205):
+        assert w.add_child(root) is not None
+        press(w, Qt.Key.Key_Escape)
+    undone = 0
+    while w.undo_action.isEnabled():
+        w.undo_action.trigger()
+        undone += 1
+    assert undone == 200
+    assert len(w.controller.document.model) == 6  # the 5 oldest adds stay
+    assert_scene_matches_model(w.controller)
+
+
+def test_read_only_disables_undo_redo(qtbot: QtBot, data: Path) -> None:
+    first = files_window(qtbot, data)
+    type_text(first, "x")
+    press(first, Qt.Key.Key_Return)
+    second = files_window(qtbot, data, load_untitled(data / "untitled.gtree"))
+    assert second.controller.document.read_only
+    assert not second.undo_action.isEnabled() and not second.redo_action.isEnabled()
+    assert not second.undo() and not second.redo()
+    assert not second.controller.undo()
+    first.close()
+
+
+def test_switching_document_resets_history_actions(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    other = tmp_path / "o.gtree"
+    write_tree(other, "O")
+    w = files_window(qtbot, data)
+    type_text(w, "x")
+    press(w, Qt.Key.Key_Return)
+    assert w.undo_action.isEnabled()
+    assert w.open_document(other)
+    assert not w.undo_action.isEnabled() and w.undo_action.text() == "&Undo"
+
+
+def test_animation_toggle_persisted(qtbot: QtBot, data: Path) -> None:
+    prefs_path = data / "preferences.json"
+    w = MainWindow(preferences=Preferences(prefs_path), autosave_path=None)
+    qtbot.addWidget(w)
+    assert w.scene.animations_enabled
+    w.animate_action.trigger()  # off
+    assert not w.animate_action.isChecked() and not w.scene.animations_enabled
+    assert Preferences(prefs_path).animations is False
+    root = w.controller.document.model.root_id
+    a = AddChildCommand(root, "a")
+    w.controller.push(a)
+    w.controller.push(AddChildCommand(root, "b"))
+    w.controller.push(AddChildCommand(a.node_id, "a1"))
+    w.add_child(a.node_id)
+    assert not w.scene.is_animating()
+    # a new window picks the preference up
+    w2 = MainWindow(preferences=Preferences(prefs_path))
+    qtbot.addWidget(w2)
+    assert not w2.animate_action.isChecked() and not w2.scene.animations_enabled
+    w2.animate_action.trigger()  # back on
+    assert Preferences(prefs_path).animations is True
+    assert w2.scene.animations_enabled
+
+
+def test_disabling_animation_mid_flight_snaps(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    root = w.controller.document.model.root_id
+    a = AddChildCommand(root, "a")
+    w.controller.push(a)
+    w.controller.push(AddChildCommand(root, "b"))
+    w.controller.push(AddChildCommand(a.node_id, "a1"))
+    w.add_child(a.node_id)
+    assert w.scene.is_animating()
+    w.set_animations_enabled(False)
+    assert not w.scene.is_animating()
+    for it in w.scene.node_items().values():
+        assert it.transform().isIdentity()
+
+
+def test_view_saved_on_close_when_only_view_changed(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    named = tmp_path / "v.gtree"
+    write_tree(named, "V", "c1", "c2")
+    w = files_window(qtbot, data, read_document(named), named)
+    w.view.set_zoom(2.0)
+    service = w.controller.autosave
+    assert service is not None
+    w.close()
+    assert read_document(named).view.zoom == pytest.approx(2.0)
+    assert service.saves_written == 1
+
+
+def test_unchanged_view_not_saved_on_close(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    named = tmp_path / "v.gtree"
+    write_tree(named, "V")
+    before = named.read_bytes()
+    w = files_window(qtbot, data, read_document(named), named)
+    service = w.controller.autosave
+    assert service is not None
+    w.close()
+    assert service.saves_written == 0
+    assert named.read_bytes() == before
+
+
+def test_new_untitled_never_created_by_view_change(qtbot: QtBot, data: Path) -> None:
+    w = files_window(qtbot, data)
+    w.view.set_zoom(2.5)
+    w.close()
+    assert not (data / "untitled.gtree").exists()
+
+
+def test_view_saved_when_switching_documents(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    a, b = tmp_path / "a.gtree", tmp_path / "b.gtree"
+    write_tree(a, "A")
+    write_tree(b, "B")
+    w = files_window(qtbot, data, read_document(a), a)
+    w.view.set_zoom(0.5)
+    assert w.open_document(b)
+    assert read_document(a).view.zoom == pytest.approx(0.5)
+
+
+def test_case_variant_path_is_same_open_file(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    named = tmp_path / "family.gtree"
+    write_tree(named, "F")
+    variant = tmp_path / "FAMILY.gtree"
+    if not variant.exists():
+        pytest.skip("case-sensitive file system")
+    w = files_window(qtbot, data, read_document(named), named)
+    assert w.open_document(variant)
+    assert w.file_path == named
+    assert not w.controller.document.read_only and w.holds_lock
+    assert fake(w).warnings == [] and fake(w).errors == []

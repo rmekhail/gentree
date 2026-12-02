@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from typing import Final
 
 from PySide6.QtCore import QEasingCurve, QObject, QPointF, QRectF, QVariantAnimation, Signal
+from PySide6.QtGui import QTextDocument
 from PySide6.QtWidgets import QGraphicsScene
 
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Position, Size
@@ -55,6 +56,9 @@ class TreeScene(QGraphicsScene):
     rename_requested = Signal(str, str)
     """An edit was committed with a changed name (arguments: node id, new name)."""
 
+    editing_changed = Signal()
+    """A node entered or left edit mode, or the text being edited changed."""
+
     def __init__(self, config: LayoutConfig = DEFAULT_CONFIG, parent: QObject | None = None):
         super().__init__(parent)
         self._config = config
@@ -63,6 +67,7 @@ class TreeScene(QGraphicsScene):
         self._edge_parent: dict[str, str] = {}
         self._placed: set[str] = set()
         self._editing: str | None = None
+        self._edited_document: QTextDocument | None = None
         self.animations_enabled = True
         self._animate_next = False
         self._offsets: dict[str, QPointF] = {}
@@ -143,9 +148,21 @@ class TreeScene(QGraphicsScene):
             return False
         if self._editing is not None and self._editing != node_id:
             self.commit_edit()
+        if self._editing == node_id:
+            return True  # already editing this node
         self._editing = node_id
         item.begin_edit()
+        self._edited_document = item.text_item.document()
+        self._edited_document.contentsChanged.connect(self.editing_changed)
+        self.editing_changed.emit()
         return True
+
+    def edit_has_changes(self) -> bool:
+        """True if the node being edited would be renamed by committing now."""
+        if self._editing is None:
+            return False
+        item = self._nodes.get(self._editing)
+        return item is not None and item.edited_text() != item.label
 
     def commit_edit(self) -> None:
         """Leave edit mode; emit :attr:`rename_requested` if the name was changed.
@@ -159,6 +176,7 @@ class TreeScene(QGraphicsScene):
         item = self._nodes.get(nid)
         if item is None:
             self._editing = None
+            self._disconnect_edited_document()
             return
         text = item.edited_text()
         self.end_edit()
@@ -171,8 +189,15 @@ class TreeScene(QGraphicsScene):
             return
         item = self._nodes.get(self._editing)
         self._editing = None
+        self._disconnect_edited_document()
         if item is not None:
             item.end_edit()
+        self.editing_changed.emit()
+
+    def _disconnect_edited_document(self) -> None:
+        if self._edited_document is not None:
+            self._edited_document.contentsChanged.disconnect(self.editing_changed)
+            self._edited_document = None
 
     # ----------------------------------------------------------- animation
     @contextmanager
@@ -267,6 +292,7 @@ class TreeScene(QGraphicsScene):
         for nid in [n for n in self._nodes if n not in live]:
             if nid == self._editing:
                 self._editing = None
+                self._disconnect_edited_document()
             self.removeItem(self._nodes.pop(nid))
         for cid in [c for c in self._edges if c not in live]:
             self._edge_parent.pop(cid, None)

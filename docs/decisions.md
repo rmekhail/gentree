@@ -407,3 +407,49 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   is where untitled trees are kept. Choose a different location."). A read-only tree's own
   path is refused as well. `save()` on an untitled or read-only tree still opens Save As
   exactly once.
+
+## M9: Undo/redo + polish
+- **History notification:** `UndoStack.changed` (a Qt-free `Event[UndoStack]`) fires after
+  every successful push, undo, redo and clear, after the model's own `changed`, so after the
+  pipeline. No-ops and failures do not fire it. `Controller.history_changed` forwards the
+  current stack's event and also fires on `set_document`, when the stack is replaced.
+  `Controller.undo()/redo()/can_undo()/can_redo()/undo_text/redo_text` are the UI's only
+  access; read-only documents report nothing to undo or redo and refuse both.
+- **Edit menu:** Undo (`QKeySequence.StandardKey.Undo`, Ctrl+Z) and Redo (Ctrl+Shift+Z and
+  Ctrl+Y). Each is enabled only when possible, and its text names the command ("Undo Add
+  Child", "Redo Rename"). Undo/redo run the stack, so every step goes through the single
+  pipeline (relayout, sync, autosave). The 200-entry cap is the stack's.
+- **Undo/redo while editing:** both commit the open edit first. Undo then reverts the latest
+  command: if the name had been changed, that is the rename just committed, so the typing
+  is reverted and Redo brings it back. While a *changed* name is being edited, Undo is
+  enabled and reads "Undo Rename". The scene's `editing_changed` signal also fires on every
+  edit keystroke so the action state stays current. To let Ctrl+Z/Ctrl+Shift+Z/Ctrl+Y
+  reach the window's actions instead of the text editor's own per-keystroke undo,
+  `NameEditor` declines those keys in `ShortcutOverride`. If the window action is disabled
+  (nothing to undo and no change), the editor keeps its local undo. Redo while editing
+  commits first, which clears the redo history, so it then does nothing.
+- **Animation toggle:** View > Animate Changes (checkable, on by default) sets
+  `TreeScene.animations_enabled`. Turning it off finishes a running animation at once. The
+  choice is stored as `{"animations": bool}` in `data_dir()/preferences.json`
+  (`core.persistence.Preferences`, JSON like `recent.json`, not QSettings), so
+  `GENTREE_DATA_DIR` isolates it. Unknown keys are kept, an unreadable store gives the
+  defaults, and write errors are only logged.
+- **Viewport saved when leaving a document:** before closing (`finish`) or switching
+  documents, if the current view differs from the one last saved (zoom by a relative
+  1e-6, centre by 1 scene unit), the document is saved once through the pipeline.
+  This only happens for a writable document whose file already exists (opened, reopened,
+  saved before, or written by New/Save As). A view change alone never creates a file, so a
+  fresh untitled window that was only panned leaves nothing behind. An unchanged view
+  causes no write.
+- **Same file through another path:** Open and Save As compare paths with
+  `persistence.same_file` (`os.path.samefile`, falling back to resolved paths). A
+  case-variant or symlinked path of the open file is treated as already open, instead of
+  being opened read-only as "open in another window".
+- **Theme:** no visual changes were needed. Fonts and colours are still defined only in
+  `theme.py`.
+- **Keyboard shortcuts (complete list):** Tab: add a child to the selected node (commits an
+  open edit first). F2 or Enter: edit the selected node. While editing: Enter commits,
+  Shift+Enter inserts a newline, Esc cancels. Esc when not editing clears the selection.
+  Ctrl+wheel zooms (0.2x to 3x). Middle-drag or Space+drag pans. Ctrl+0: Fit. Ctrl+N: New.
+  Ctrl+O: Open. Ctrl+S: Save. Ctrl+Shift+S: Save As. Ctrl+Z: Undo. Ctrl+Shift+Z or Ctrl+Y:
+  Redo. On macOS, Ctrl means Cmd. Window shortcuts act only in the active window.

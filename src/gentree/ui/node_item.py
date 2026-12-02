@@ -25,12 +25,13 @@ from __future__ import annotations
 import math
 from typing import Final, Protocol
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QFocusEvent,
     QFontMetricsF,
     QKeyEvent,
+    QKeySequence,
     QPainter,
     QPen,
     QTextCursor,
@@ -251,6 +252,18 @@ def editor_text(document: QTextDocument) -> str:
     return document.toRawText().replace(PARAGRAPH_SEPARATOR, "\n")
 
 
+REDO_ALT_SHORTCUT: Final = "Ctrl+Y"
+
+
+def is_history_shortcut(event: QKeyEvent) -> bool:
+    """True for the application's Undo/Redo key combinations."""
+    return (
+        event.matches(QKeySequence.StandardKey.Undo)
+        or event.matches(QKeySequence.StandardKey.Redo)
+        or QKeySequence(event.keyCombination()) == QKeySequence(REDO_ALT_SHORTCUT)
+    )
+
+
 class NameEditor(QGraphicsTextItem):
     """The label of a :class:`NodeItem`, which doubles as its in-place editor.
 
@@ -282,6 +295,18 @@ class NameEditor(QGraphicsTextItem):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def sceneEvent(self, event: QEvent) -> bool:  # noqa: N802 - Qt override
+        # Let the window's Undo/Redo shortcuts fire while editing (they commit the
+        # edit first) instead of the text editor's own per-keystroke undo.
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and isinstance(event, QKeyEvent)
+            and is_history_shortcut(event)
+        ):
+            event.ignore()
+            return True
+        return super().sceneEvent(event)
 
     def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802 - Qt override
         super().focusOutEvent(event)

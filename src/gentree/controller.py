@@ -29,7 +29,7 @@ from collections.abc import Callable
 from gentree.core import layout
 from gentree.core.commands import AddChildCommand, Command, RenameCommand, UndoStack
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Position
-from gentree.core.model import TreeChange
+from gentree.core.model import Event, TreeChange
 from gentree.core.persistence import FLUSH_TIMEOUT_S, AutosaveService, SaveState
 from gentree.core.schema import (
     TreeDocument,
@@ -63,6 +63,9 @@ class Controller:
         self._view_state = view_state
         self._document = document
         self._undo = UndoStack(document.model)
+        self.history_changed: Event[Controller] = Event()
+        """Emitted whenever undo/redo availability or texts may have changed."""
+        self._undo.changed.connect(self._on_history_changed)
         self.last_error: BaseException | None = None
         self.pipeline_runs = 0
         document.model.changed.connect(self._on_model_changed)
@@ -114,6 +117,37 @@ class Controller:
             ok = self.push(command)
         return command.node_id if ok else None
 
+    def can_undo(self) -> bool:
+        return not self._document.read_only and self._undo.can_undo()
+
+    def can_redo(self) -> bool:
+        return not self._document.read_only and self._undo.can_redo()
+
+    @property
+    def undo_text(self) -> str:
+        """Name of the command Undo would revert ("" if none)."""
+        return self._undo.undo_text
+
+    @property
+    def redo_text(self) -> str:
+        """Name of the command Redo would reapply ("" if none)."""
+        return self._undo.redo_text
+
+    def undo(self) -> bool:
+        """User action *Undo*: through the undo stack, so the full pipeline runs."""
+        if self._document.read_only:
+            return False
+        return self._undo.undo()
+
+    def redo(self) -> bool:
+        """User action *Redo*: through the undo stack, so the full pipeline runs."""
+        if self._document.read_only:
+            return False
+        return self._undo.redo()
+
+    def _on_history_changed(self, _stack: UndoStack) -> None:
+        self.history_changed.emit(self)
+
     def rename(self, node_id: str, name: str) -> bool:
         """User action *Rename*: set ``node_id``'s name to ``name`` verbatim.
 
@@ -136,10 +170,13 @@ class Controller:
             self._autosave.close(FLUSH_TIMEOUT_S)
         self._autosave = autosave
         self._document.model.changed.disconnect(self._on_model_changed)
+        self._undo.changed.disconnect(self._on_history_changed)
         self._document = document
         self._undo = UndoStack(document.model)
+        self._undo.changed.connect(self._on_history_changed)
         document.model.changed.connect(self._on_model_changed)
         self._run_pipeline(save=False)
+        self.history_changed.emit(self)
 
     def save_now(self, timeout: float = FLUSH_TIMEOUT_S) -> bool:
         """Request a save of the current state and wait for it. True if it was written."""

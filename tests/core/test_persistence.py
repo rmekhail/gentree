@@ -498,3 +498,40 @@ def test_lock_path_and_remove_file(tmp_path: Path) -> None:
     p.write_bytes(b"x")
     assert remove_file(p) and not p.exists()
     assert not remove_file(tmp_path)  # a directory cannot be unlinked
+
+
+# ------------------------------------------------------------- M9: preferences
+def test_preferences_defaults_persist_and_bad_store(tmp_path: Path) -> None:
+    from gentree.core.persistence import Preferences
+
+    store = tmp_path / "data" / "preferences.json"
+    prefs = Preferences(store)
+    assert prefs.animations is True
+    assert not store.exists()  # nothing written until something changes
+    prefs.animations = False
+    assert Preferences(store).animations is False
+    prefs.animations = True
+    assert Preferences(store).animations is True
+    for content in (b"junk", b"[1]", b'{"animations": "yes"}'):
+        store.write_bytes(content)
+        assert Preferences(store).animations is True
+    store.write_bytes(b'{"animations": false, "future": 3}')
+    kept = Preferences(store)
+    kept.animations = True
+    assert b'"future": 3' in store.read_bytes()  # unknown keys preserved
+    memory = Preferences(None)
+    memory.animations = False
+    assert memory.animations is False
+
+
+def test_same_file(tmp_path: Path) -> None:
+    from gentree.core.persistence import same_file
+
+    a = tmp_path / "a.gtree"
+    a.write_bytes(b"x")
+    link = tmp_path / "link.gtree"
+    link.symlink_to(a)
+    assert same_file(a, link)
+    assert same_file(a, tmp_path / "." / "a.gtree")
+    assert not same_file(a, tmp_path / "missing.gtree")
+    assert same_file(tmp_path / "m.gtree", tmp_path / "sub" / ".." / "m.gtree")  # fallback

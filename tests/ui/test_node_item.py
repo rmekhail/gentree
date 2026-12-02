@@ -924,3 +924,26 @@ def test_button_click_survives_button_moving_before_release(view: TreeView, qtbo
     node.setPos(node.pos() - QPointF(300, 0))
     qtbot.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=p + QPoint(200, 200))
     assert fired == [True]
+
+
+# ------------------------------------------------------------- M9: edit-change signal
+def test_editing_changed_signal_lifecycle(view: TreeView, qtbot: QtBot) -> None:
+    scene = view.tree_scene
+    nid = next(iter(scene.node_items()))
+    item = scene.node_item(nid)
+    assert item is not None
+    count: list[int] = []
+    scene.editing_changed.connect(lambda: count.append(1))
+    scene.begin_edit(nid)
+    scene.begin_edit(nid)  # again: no second connection
+    assert len(count) == 1
+    assert not scene.edit_has_changes()
+    item.text_item.setPlainText("changed")
+    assert scene.edit_has_changes()
+    typed = len(count)
+    assert typed >= 2
+    scene.end_edit()
+    assert not scene.edit_has_changes()
+    after_end = len(count)
+    item.text_item.setPlainText("not editing")  # no longer connected
+    assert len(count) == after_end

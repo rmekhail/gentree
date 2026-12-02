@@ -40,6 +40,7 @@ __all__ = [
     "RECENT_LIMIT",
     "TMP_SUFFIX",
     "AutosaveService",
+    "Preferences",
     "RecentFiles",
     "SaveEvent",
     "SaveState",
@@ -49,6 +50,7 @@ __all__ = [
     "lock_path_for",
     "read_document",
     "remove_file",
+    "same_file",
     "tmp_path_for",
 ]
 
@@ -79,6 +81,15 @@ def lock_path_for(path: Path) -> Path:
 def ensure_directory(directory: Path) -> None:
     """Create ``directory`` (and parents) if missing. Raises ``OSError``."""
     directory.mkdir(parents=True, exist_ok=True)
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """True if ``a`` and ``b`` name the same file (also on case-insensitive file
+    systems and through symlinks); falls back to comparing resolved paths."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return Path(a).resolve() == Path(b).resolve()
 
 
 def remove_file(path: Path) -> bool:
@@ -353,3 +364,53 @@ class RecentFiles:
             atomic_write(self._store, data.encode("utf-8"))
         except OSError as exc:
             log.warning("could not save recent files list %s: %s", self._store, exc)
+
+
+class Preferences:
+    """Small user preferences stored as a JSON object in ``store`` (None: memory only).
+
+    Unknown keys are kept; a missing or unreadable store gives the defaults;
+    write errors are logged, never raised.
+    """
+
+    ANIMATIONS = "animations"
+    DEFAULTS: Final[dict[str, bool]] = {ANIMATIONS: True}
+
+    def __init__(self, store: Path | None) -> None:
+        self._store = store
+        self._values: dict[str, object] = self._load()
+
+    @property
+    def store(self) -> Path | None:
+        return self._store
+
+    @property
+    def animations(self) -> bool:
+        value = self._values.get(self.ANIMATIONS, self.DEFAULTS[self.ANIMATIONS])
+        return value if isinstance(value, bool) else self.DEFAULTS[self.ANIMATIONS]
+
+    @animations.setter
+    def animations(self, enabled: bool) -> None:
+        if self._values.get(self.ANIMATIONS) == enabled:
+            return
+        self._values[self.ANIMATIONS] = bool(enabled)
+        self._save()
+
+    def _load(self) -> dict[str, object]:
+        if self._store is None or not self._store.exists():
+            return {}
+        try:
+            raw = json.loads(self._store.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("ignoring unreadable preferences %s: %s", self._store, exc)
+            return {}
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _save(self) -> None:
+        if self._store is None:
+            return
+        data = json.dumps(self._values, ensure_ascii=False, indent=1, sort_keys=True)
+        try:
+            atomic_write(self._store, data.encode("utf-8"))
+        except OSError as exc:
+            log.warning("could not save preferences %s: %s", self._store, exc)

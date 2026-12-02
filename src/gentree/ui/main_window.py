@@ -28,6 +28,7 @@ from gentree.core.codec import FILE_EXTENSION
 from gentree.core.persistence import (
     FLUSH_TIMEOUT_S,
     AutosaveService,
+    Preferences,
     RecentFiles,
     SaveEvent,
     SaveState,
@@ -35,9 +36,11 @@ from gentree.core.persistence import (
     lock_path_for,
     read_document,
     remove_file,
+    same_file,
 )
-from gentree.core.schema import InvalidTreeFile, TreeDocument, TreeEncodeError
+from gentree.core.schema import InvalidTreeFile, TreeDocument, TreeEncodeError, ViewState
 from gentree.ui import theme
+from gentree.ui.node_item import REDO_ALT_SHORTCUT
 from gentree.ui.tree_scene import TreeScene
 from gentree.ui.tree_view import TreeView
 
@@ -52,6 +55,16 @@ READ_ONLY_NEWER: Final = "Read-only: this tree was made by a newer version of Ge
 READ_ONLY_NO_ACCESS: Final = "Read-only: this folder cannot be written to"
 READ_ONLY_TITLE_SUFFIX: Final = " [Read-only]"
 OLD_SAVE_PROBLEM_MESSAGE_MS: Final = 15000
+VIEW_CENTER_TOLERANCE: Final = 1.0  # scene units: smaller pans are not worth a save
+VIEW_ZOOM_TOLERANCE: Final = 1e-6
+
+
+def views_differ(a: ViewState, b: ViewState) -> bool:
+    return (
+        abs(a.zoom - b.zoom) > VIEW_ZOOM_TOLERANCE * max(1.0, abs(a.zoom))
+        or abs(a.center_x - b.center_x) > VIEW_CENTER_TOLERANCE
+        or abs(a.center_y - b.center_y) > VIEW_CENTER_TOLERANCE
+    )
 
 
 class FileDialogs:
@@ -134,6 +147,7 @@ class MainWindow(QMainWindow):
         untitled_path: Path | None = None,
         recent: RecentFiles | None = None,
         dialogs: FileDialogs | None = None,
+        preferences: Preferences | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(theme.WINDOW_TITLE)
@@ -144,6 +158,8 @@ class MainWindow(QMainWindow):
         self.untitled_path = untitled_path
         self.recent = recent if recent is not None else RecentFiles(None)
         self.dialogs = dialogs if dialogs is not None else FileDialogs()
+        self.preferences = preferences if preferences is not None else Preferences(None)
+        self._on_disk = document is not None  # a passed-in document was read from its file
         self.file_path: Path | None = None
         self.read_only_reason: str | None = None
         self.last_switch_problem: str | None = None
@@ -165,6 +181,7 @@ class MainWindow(QMainWindow):
             doc, self.scene, autosave=autosave, view_state=self.view.view_state
         )
         self._build_file_menu()
+        self._build_edit_menu()
 
         view_menu = self.menuBar().addMenu("&View")
         self.fit_action = QAction("&Fit to Window", self)
@@ -172,6 +189,12 @@ class MainWindow(QMainWindow):
         self.fit_action.triggered.connect(self.view.fit_all)
         view_menu.addAction(self.fit_action)
         self.addAction(self.fit_action)
+        self.animate_action = QAction("&Animate Changes", self)
+        self.animate_action.setCheckable(True)
+        self.animate_action.setChecked(self.preferences.animations)
+        self.scene.animations_enabled = self.preferences.animations
+        self.animate_action.toggled.connect(self.set_animations_enabled)
+        view_menu.addAction(self.animate_action)
 
         self.scene.add_child_requested.connect(self.add_child)
         self.scene.edit_requested.connect(self.edit_node)
@@ -259,6 +282,7 @@ class MainWindow(QMainWindow):
         self._finished = True
         # Order matters: the commit's save request must be part of the flush.
         self.scene.commit_edit()
+        self._save_view_if_changed()
         done = self.controller.shutdown(timeout)
         self._release_lock()
         return done
@@ -362,6 +386,7 @@ class MainWindow(QMainWindow):
     def _switch_to(self, doc: TreeDocument, path: Path | None, fresh: bool) -> None:
         """Show ``doc`` (stored at ``path``): commit, flush, unlock, then attach."""
         self.scene.commit_edit()
+        self._save_view_if_changed()
         old_service = self.controller.autosave
         flushed = self.controller.shutdown()  # flush the old document's autosave
         old_problem = self._final_save_problem(old_service, flushed)
@@ -369,6 +394,7 @@ class MainWindow(QMainWindow):
         service = self._prepare(doc, path)
         self.scene.clearSelection()
         self.controller.set_document(doc, autosave=service)
+        self._on_disk = not fresh
         self._restore_view = not fresh
         self._apply_initial_view()
         if fresh:
@@ -412,7 +438,7 @@ class MainWindow(QMainWindow):
         ):
             return False
         self._switch_to(TreeDocument.new(), self.untitled_path, fresh=True)
-        self.controller.save_now()  # the untitled file now holds the blank tree
+        self._on_disk = self.controller.save_now()  # the untitled file holds the blank tree
         return True
 
     def open_document(self, path: Path | None = None) -> bool:
@@ -423,8 +449,8 @@ class MainWindow(QMainWindow):
             if path is None:
                 return False
         path = Path(path)
-        if self.file_path is not None and path.resolve() == self.file_path.resolve():
-            return True  # already open here
+        if self.file_path is not None and same_file(path, self.file_path):
+            return True  # already open here (also a case/symlink variant of its path)
         try:
             doc = read_document(path)
         except FileNotFoundError:
@@ -481,7 +507,7 @@ class MainWindow(QMainWindow):
             path = path.with_name(path.name + FILE_EXTENSION)
         self.scene.commit_edit()
         doc = self.controller.document
-        if self.file_path is not None and path.resolve() == self.file_path.resolve():
+        if self.file_path is not None and same_file(path, self.file_path):
             # Never re-enter save()/save_as(): at most one dialog per user action.
             if self.is_untitled:
                 self.dialogs.error(
@@ -520,11 +546,80 @@ class MainWindow(QMainWindow):
         self._lock = lock
         self.file_path = path
         self.read_only_reason = None
+        self._on_disk = True
         if old_untitled and old_path is not None:
             remove_file(old_path)  # the next launch starts a fresh untitled tree
         self.recent.add(path)
         self._update_document_indicators(doc)
         return True
+
+    # ------------------------------------------------------------ undo/redo
+    def _build_edit_menu(self) -> None:
+        menu = self.menuBar().addMenu("&Edit")
+        self.undo_action = QAction("&Undo", self)
+        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self.undo_action.triggered.connect(self.undo)
+        self.redo_action = QAction("&Redo", self)
+        self.redo_action.setShortcuts(
+            [QKeySequence("Ctrl+Shift+Z"), QKeySequence(REDO_ALT_SHORTCUT)]
+        )
+        self.redo_action.triggered.connect(self.redo)
+        menu.addAction(self.undo_action)
+        menu.addAction(self.redo_action)
+        self.addAction(self.undo_action)
+        self.addAction(self.redo_action)
+        self.controller.history_changed.connect(lambda _c: self.update_history_actions())
+        self.scene.editing_changed.connect(self.update_history_actions)
+        self.update_history_actions()
+
+    def update_history_actions(self) -> None:
+        """Enable Undo/Redo and name the command they act on (disabled when read-only)."""
+        c = self.controller
+        # While a changed name is being edited, Undo commits it (a Rename) and
+        # undoes that, i.e. reverts the typing.
+        editing = self.scene.edit_has_changes() and not c.document.read_only
+        self.undo_action.setEnabled(c.can_undo() or editing)
+        self.redo_action.setEnabled(c.can_redo())
+        if editing:
+            self.undo_action.setText("&Undo Rename")
+        else:
+            self.undo_action.setText(f"&Undo {c.undo_text}" if c.can_undo() else "&Undo")
+        self.redo_action.setText(f"&Redo {c.redo_text}" if c.can_redo() else "&Redo")
+
+    def undo(self) -> bool:
+        """Edit > Undo: commit an open edit first, then undo through the pipeline."""
+        self.scene.commit_edit()
+        return self.controller.undo()
+
+    def redo(self) -> bool:
+        """Edit > Redo: commit an open edit first, then redo through the pipeline."""
+        self.scene.commit_edit()
+        return self.controller.redo()
+
+    # ------------------------------------------------------------ view prefs
+    def set_animations_enabled(self, enabled: bool) -> None:
+        """View > Animate Changes: toggle the Add Child move animation (persisted)."""
+        self.scene.animations_enabled = enabled
+        if not enabled:
+            self.scene.finish_animation()
+        self.preferences.animations = enabled
+        if self.animate_action.isChecked() != enabled:
+            self.animate_action.setChecked(enabled)
+
+    def _save_view_if_changed(self) -> bool:
+        """Before leaving a document: if only the viewport changed since the last
+        save, write it once (never creates a file that does not exist yet)."""
+        service = self.controller.autosave
+        doc = self.controller.document
+        if service is None or doc.read_only:
+            return False
+        if not self._on_disk:
+            service.flush()
+            if service.saves_written == 0:
+                return False
+        if not views_differ(doc.view, self.view.view_state()):
+            return False
+        return self.controller.save_now()
 
     def _apply_initial_view(self) -> None:
         if self._restore_view:

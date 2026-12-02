@@ -11,7 +11,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
 
-from gentree.core.model import TreeInvariantError, TreeModel, new_node_id
+from gentree.core.model import Event, TreeInvariantError, TreeModel, new_node_id
 
 __all__ = [
     "DEFAULT_UNDO_LIMIT",
@@ -106,7 +106,13 @@ class RenameCommand(Command):
 
 
 class UndoStack:
-    """Linear undo/redo history bound to one model, capped at ``limit`` entries."""
+    """Linear undo/redo history bound to one model, capped at ``limit`` entries.
+
+    :attr:`changed` is emitted (with the stack) after every successful push,
+    undo, redo or clear, i.e. whenever ``can_undo``/``can_redo`` or the
+    action texts may have changed. It fires after the model's own
+    ``changed`` notification (so after the pipeline has run).
+    """
 
     def __init__(self, model: TreeModel, limit: int = DEFAULT_UNDO_LIMIT) -> None:
         if limit < 1:
@@ -115,6 +121,7 @@ class UndoStack:
         self._limit = limit
         self._undo: deque[Command] = deque(maxlen=limit)
         self._redo: list[Command] = []
+        self.changed: Event[UndoStack] = Event()
 
     @property
     def model(self) -> TreeModel:
@@ -135,6 +142,7 @@ class UndoStack:
         command.execute(self._model)
         self._undo.append(command)  # deque(maxlen) drops the oldest beyond the limit
         self._redo.clear()
+        self.changed.emit(self)
         return True
 
     def can_undo(self) -> bool:
@@ -154,6 +162,7 @@ class UndoStack:
             self._undo.append(command)
             raise
         self._redo.append(command)
+        self.changed.emit(self)
         return True
 
     def redo(self) -> bool:
@@ -167,11 +176,13 @@ class UndoStack:
             self._redo.append(command)
             raise
         self._undo.append(command)
+        self.changed.emit(self)
         return True
 
     def clear(self) -> None:
         self._undo.clear()
         self._redo.clear()
+        self.changed.emit(self)
 
     @property
     def undo_count(self) -> int:
