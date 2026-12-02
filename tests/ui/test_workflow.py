@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QLockFile, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QFocusEvent, QKeyEvent, QKeySequence
+from PySide6.QtGui import QFocusEvent, QKeyEvent, QKeySequence, QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 from pytestqt.qtbot import QtBot
 
@@ -698,6 +698,131 @@ def test_trailing_newline_kept_verbatim(window: MainWindow) -> None:
     press(window, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
     press(window, Qt.Key.Key_Return)
     assert window.controller.document.model.node(root).name == "a\n"
+
+
+def space_event(kind: QEvent.Type, *, autorepeat: bool = False) -> QKeyEvent:
+    """A real Space key event (key code Key_Space and text " "), as a keyboard sends it."""
+    return QKeyEvent(kind, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ", autorepeat)
+
+
+def press_space(window: MainWindow, *, autorepeat: bool = False) -> None:
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyPress, autorepeat=autorepeat))
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyRelease, autorepeat=autorepeat))
+
+
+def type_real(window: MainWindow, text: str) -> None:
+    """Type ``text``, sending spaces as real Key_Space press/release pairs."""
+    for ch in text:
+        if ch == " ":
+            press_space(window)
+        else:
+            type_text(window, ch)
+
+
+def vp_mouse(window: MainWindow, kind: QEvent.Type, pos: QPoint) -> None:
+    view = window.view
+    button = Qt.MouseButton.LeftButton
+    event = QMouseEvent(
+        kind,
+        QPointF(pos),
+        QPointF(view.viewport().mapToGlobal(pos)),
+        button if kind != QEvent.Type.MouseMove else Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton if kind == QEvent.Type.MouseButtonRelease else button,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(view.viewport(), event)
+
+
+def view_scroll(window: MainWindow) -> tuple[int, int]:
+    v = window.view
+    return v.horizontalScrollBar().value(), v.verticalScrollBar().value()
+
+
+def left_drag_pans(window: MainWindow, start: QPoint) -> bool:
+    """Left-drag from ``start``; True if the view panned (scrolled or entered pan mode)."""
+    before = view_scroll(window)
+    vp_mouse(window, QEvent.Type.MouseButtonPress, start)
+    panning = window.view.is_panning()
+    vp_mouse(window, QEvent.Type.MouseMove, start + QPoint(40, 25))
+    vp_mouse(window, QEvent.Type.MouseButtonRelease, start + QPoint(40, 25))
+    return panning or view_scroll(window) != before
+
+
+def test_real_space_key_types_space_while_editing(window: MainWindow) -> None:
+    root = window.controller.document.model.root_id
+    type_text(window, "Anna")
+    press_space(window)
+    type_text(window, "Maria")
+    press(window, Qt.Key.Key_Return)
+    assert window.controller.document.model.node(root).name == "Anna Maria"
+
+
+@pytest.mark.parametrize("name", ["  Anna   Maria  ", " ", "a  b", "Anna "])
+def test_real_spaces_kept_verbatim(window: MainWindow, name: str) -> None:
+    root = window.controller.document.model.root_id
+    type_real(window, name)
+    press(window, Qt.Key.Key_Return)
+    assert window.controller.document.model.node(root).name == name
+
+
+def test_autorepeat_space_while_editing_inserts_spaces(window: MainWindow) -> None:
+    root = window.controller.document.model.root_id
+    type_text(window, "A")
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyPress))
+    for _ in range(2):
+        QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyRelease, autorepeat=True))
+        QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyPress, autorepeat=True))
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyRelease))
+    type_text(window, "B")
+    press(window, Qt.Key.Key_Return)
+    assert window.controller.document.model.node(root).name == "A   B"
+
+
+def test_space_while_editing_does_not_arm_panning(window: MainWindow) -> None:
+    root = window.controller.document.model.root_id
+    window.view.set_zoom(3.0)
+    assert window.scene.editing_node_id == root
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyPress))  # held down
+    assert not window.view._space_down
+    assert not left_drag_pans(window, viewport_point(window, root))
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyRelease))
+    assert not window.view._space_down
+    assert not window.view.is_panning()
+
+
+def test_space_drag_pans_when_not_editing(window: MainWindow) -> None:
+    committed_window(window)
+    window.view.set_zoom(3.0)
+    p = QPoint(5, 5)
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyPress))
+    assert window.view._space_down
+    before = view_scroll(window)
+    assert left_drag_pans(window, p)
+    assert view_scroll(window) == (before[0] - 40, before[1] - 25)
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyRelease))
+    assert not window.view._space_down
+    assert not left_drag_pans(window, p)
+
+
+def test_edit_started_while_space_held_does_not_stay_in_pan_mode(window: MainWindow) -> None:
+    c, root = committed_window(window)
+    window.view.set_zoom(3.0)
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyPress))  # arm pan
+    assert window.view._space_down
+    press(window, Qt.Key.Key_F2)  # start editing while Space is still held
+    assert window.scene.editing_node_id == root
+    # a left press now belongs to the editor, not to panning
+    assert not left_drag_pans(window, viewport_point(window, root))
+    QApplication.sendEvent(window.view, space_event(QEvent.Type.KeyRelease))
+    assert not window.view._space_down
+    assert not window.view.is_panning()
+    type_text(window, "X")
+    press_space(window)
+    type_text(window, "Y")
+    press(window, Qt.Key.Key_Return)
+    # the left press placed the text cursor inside "Root"; the typed space must be there
+    name = c.document.model.node(root).name
+    assert "X Y" in name and name.replace("X Y", "") == "Root"
 
 
 def test_escape_cancels(window: MainWindow) -> None:

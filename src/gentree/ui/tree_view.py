@@ -174,7 +174,12 @@ class TreeView(QGraphicsView):
                 event.accept()
                 self.edit_key.emit()
                 return
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+        # While a name is being edited, Space is text: it goes to the editor.
+        if (
+            event.key() == Qt.Key.Key_Space
+            and not event.isAutoRepeat()
+            and self._tree_scene.editing_node_id is None
+        ):
             self._space_down = True
             if self._pan_anchor is None:
                 self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
@@ -184,9 +189,14 @@ class TreeView(QGraphicsView):
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            # Always disarm, even while editing (Space may have been pressed before
+            # the edit started), so no stale pan state is left behind.
             self._space_down = False
             if self._pan_anchor is None:
                 self.viewport().unsetCursor()
+            if self._tree_scene.editing_node_id is not None:
+                super().keyReleaseEvent(event)
+                return
             event.accept()
             return
         super().keyReleaseEvent(event)
@@ -199,7 +209,9 @@ class TreeView(QGraphicsView):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         button = event.button()
         if button == Qt.MouseButton.MiddleButton or (
-            button == Qt.MouseButton.LeftButton and self._space_down
+            button == Qt.MouseButton.LeftButton
+            and self._space_down
+            and self._tree_scene.editing_node_id is None
         ):
             self._pan_anchor = event.position().toPoint()
             self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)

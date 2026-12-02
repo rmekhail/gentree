@@ -450,6 +450,13 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
 - **Keyboard shortcuts (complete list):** Tab: add a child to the selected node (commits an
   open edit first). F2 or Enter: edit the selected node. While editing: Enter commits,
   Shift+Enter inserts a newline, Esc cancels. Esc when not editing clears the selection.
-  Ctrl+wheel zooms (0.2x to 3x). Middle-drag or Space+drag pans. Ctrl+0: Fit. Ctrl+N: New.
+  Ctrl+wheel zooms (0.2x to 3x). Middle-drag or Space+drag pans (Space+drag only when not editing). Ctrl+0: Fit. Ctrl+N: New.
   Ctrl+O: Open. Ctrl+S: Save. Ctrl+Shift+S: Save As. Ctrl+Z: Undo. Ctrl+Shift+Z or Ctrl+Y:
   Redo. On macOS, Ctrl means Cmd. Window shortcuts act only in the active window.
+
+## Fix: Space key while editing
+- **Space key while editing (fix):** Space while a name is being edited types a space
+  (press and release go to the editor). Space+left-drag panning is armed only when no
+  name is being edited. Releasing Space always disarms panning, and a left press while
+  editing never pans, so an edit started while Space is held does not leave the view in
+  pan mode.
