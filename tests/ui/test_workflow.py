@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import random
+import statistics
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
@@ -21,6 +23,7 @@ from gentree.controller import Controller
 from gentree.core.codec import BsonCodec
 from gentree.core.commands import AddChildCommand, RenameCommand, UndoStack
 from gentree.core.layout import clamp_size, compute
+from gentree.core.model import Node, TreeModel, new_node_id
 from gentree.core.persistence import (
     AutosaveService,
     Preferences,
@@ -35,6 +38,7 @@ from gentree.ui import main_window as main_window_module
 from gentree.ui.main_window import READ_ONLY_LOCKED, READ_ONLY_NEWER, FileDialogs, MainWindow
 from gentree.ui.node_item import NodeItem, OverlayButton
 from gentree.ui.tree_scene import TreeScene
+from gentree.ui.tree_view import TreeView
 
 
 def test_main_window_opens_blank(qtbot: QtBot) -> None:
@@ -2278,3 +2282,197 @@ def test_clamped_zoom_file_untouched_on_close(
     w = files_window(qtbot, data, read_document(path), path)
     w.close()
     assert path.read_bytes() == raw
+
+
+# --------------------------------------------------------------------- M10
+
+PERF_NODES = 2000
+PERF_BUDGET_S = 0.050  # CLAUDE.md: <50 ms layout + sync per add at 2,000 nodes
+PERF_SAMPLES = 9
+
+
+def perf_tree(shape: str, names_: list[str], n: int = PERF_NODES) -> tuple[TreeDocument, list[str]]:
+    rng = random.Random(10)
+    ids = [new_node_id() for _ in range(n)]
+    nodes = [Node(id=ids[0], name=names_[0])]
+    for i in range(1, n):
+        if shape == "wide":
+            p = 0
+        elif shape == "deep":
+            p = i - 1
+        elif shape == "balanced":
+            p = (i - 1) // 3
+        else:
+            p = rng.randrange(i)
+        nodes.append(Node(id=ids[i], name=names_[i % len(names_)], parent_id=ids[p]))
+    by_id = {node.id: node for node in nodes}
+    for node in nodes[1:]:
+        assert node.parent_id is not None
+        by_id[node.parent_id].children.append(node.id)
+    return TreeDocument(model=TreeModel.from_nodes(nodes)), ids
+
+
+@pytest.mark.parametrize("shape", ["wide", "deep", "balanced", "random"])
+def test_add_child_at_2000_nodes_within_budget(
+    qtbot: QtBot, unicode_names: dict[str, str], shape: str
+) -> None:
+    """Median of several real pipeline runs (measure, layout, sync incl. the view's
+    scene-rect update) per Add Child; the snapshot cost is checked too."""
+    doc, ids = perf_tree(shape, [*unicode_names.values(), "Ann", "Bob Smith"])
+    scene = TreeScene()
+    view = TreeView(scene)
+    qtbot.addWidget(view)
+    controller = Controller(doc, scene)
+    rng = random.Random(4)
+    adds: list[float] = []
+    dumps: list[float] = []
+    for _ in range(PERF_SAMPLES):
+        parent = rng.choice(ids)
+        t0 = time.perf_counter()
+        assert controller.push(AddChildCommand(parent, "new א"))
+        adds.append(time.perf_counter() - t0)
+        t0 = time.perf_counter()
+        dump_document(doc)
+        dumps.append(time.perf_counter() - t0)
+    assert controller.last_error is None
+    assert statistics.median(adds) < PERF_BUDGET_S, f"{shape}: {sorted(adds)}"
+    assert statistics.median(dumps) < PERF_BUDGET_S, f"{shape} snapshot: {sorted(dumps)}"
+    assert_scene_matches_model(controller)
+
+
+def test_sync_touches_only_changed_items(controller: Controller) -> None:
+    root = controller.document.model.root_id
+    a = AddChildCommand(root, "a")
+    controller.push(a)
+    for i in range(20):
+        controller.push(AddChildCommand(a.node_id, f"a{i}"))
+    b = AddChildCommand(root, "b")
+    controller.push(b)
+    scene = controller.scene
+    edges_before = {cid: e.points for cid, e in scene.edge_items().items()}
+    controller.push(AddChildCommand(b.node_id, "b1"))  # 'a' and its subtree do not move
+    unchanged = [cid for cid in controller.document.model.children_of(a.node_id)]
+    for cid in unchanged:
+        edge = scene.edge_item(cid)
+        assert edge is not None and edge.points == edges_before[cid]
+    assert_scene_matches_model(controller)
+    expected = QRectF()
+    for it in scene.node_items().values():
+        expected = expected.united(it.boundingRect().translated(it.pos()))
+    assert scene.content_rect() == expected
+
+
+def test_very_deep_tree_in_ui(qtbot: QtBot) -> None:
+    n = 4000
+    ids = [new_node_id() for _ in range(n)]
+    nodes = [Node(id=ids[0], name="r")]
+    nodes += [Node(id=ids[i], name=f"n{i}", parent_id=ids[i - 1]) for i in range(1, n)]
+    for i in range(n - 1):
+        nodes[i].children.append(ids[i + 1])
+    w = MainWindow(TreeDocument(model=TreeModel.from_nodes(nodes)))
+    qtbot.addWidget(w)
+    w.show()
+    qtbot.waitExposed(w)
+    assert w.controller.last_error is None
+    w.view.fit_all()
+    leaf = ids[-1]
+    assert w.add_child(leaf) is not None
+    w.scene.finish_animation()
+    assert w.controller.undo()
+    assert w.view.grab().width() > 0  # paints without recursion problems
+    assert_scene_matches_model(w.controller)
+
+
+def test_huge_names_render(controller: Controller) -> None:
+    root = controller.document.model.root_id
+    cfg = controller.config
+    for name in ("x" * 20000, "word " * 20000, "م" * 20000 + "\n" * 50):
+        assert controller.push(RenameCommand(root, name))
+        it = controller.scene.node_item(root)
+        assert it is not None
+        w, h = it.box_size()
+        assert cfg.min_box_w <= w <= cfg.max_box_w and h > cfg.min_box_h
+        assert controller.last_error is None
+        assert controller.document.model.node(root).name == name
+
+
+def test_repeated_open_close_cycles_do_not_leak(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    import threading
+
+    files = []
+    for i in range(3):
+        f = tmp_path / f"f{i}.gtree"
+        write_tree(f, f"F{i}", "c")
+        files.append(f)
+    baseline = threading.active_count()
+    w = files_window(qtbot, data)
+    for cycle in range(8):
+        for f in files:
+            assert w.open_document(f)
+            w.add_child(w.controller.document.model.root_id)
+            press(w, Qt.Key.Key_Escape)
+        assert w.new_document() or fake(w).confirms
+        assert threading.active_count() <= baseline + 1, cycle  # one live worker at most
+        assert len(w.scene.node_items()) == len(w.controller.document.model)
+        assert len(w.scene.edge_items()) == len(w.controller.document.model) - 1
+    w.close()
+    assert threading.active_count() == baseline
+    for f in [*files, data / "untitled.gtree"]:
+        assert lock_is_free(f)
+        assert not Path(str(f) + ".lock").exists()
+        assert len(read_document(f).model) >= 1
+
+
+TERM_SCRIPT = """
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from gentree import app as gapp
+
+def act():
+    (w,) = [x for x in QApplication.topLevelWidgets() if hasattr(x, "controller")]
+    w.scene.end_edit()
+    w.edit_node(w.controller.document.model.root_id)
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    QApplication.sendEvent(
+        w.view, QKeyEvent(QEvent.Type.KeyPress, 0, Qt.KeyboardModifier.NoModifier, "Typed")
+    )
+    print("ACTED", flush=True)
+
+gapp.create_app([])  # timers need the application to exist
+QTimer.singleShot(300, act)
+raise SystemExit(gapp.main([]))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_sigterm_commits_flushes_and_unlocks(tmp_path: Path) -> None:
+    import signal as _signal
+
+    data_dir_ = tmp_path / "data"
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "PYTHONPATH": os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH", "")) if p),
+        "GENTREE_DATA_DIR": str(data_dir_),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-c", TERM_SCRIPT],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == b"ACTED"
+        proc.send_signal(_signal.SIGTERM)
+        _out, err = proc.communicate(timeout=20)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 0, err.decode(errors="replace")
+    assert b"Traceback" not in err
+    untitled = data_dir_ / "untitled.gtree"
+    assert read_document(untitled).model.root.name == "Typed"  # open edit committed + saved
+    assert not Path(str(untitled) + ".lock").exists()

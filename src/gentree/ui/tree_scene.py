@@ -34,7 +34,7 @@ from PySide6.QtWidgets import QGraphicsScene
 from gentree.core.layout import DEFAULT_CONFIG, LayoutConfig, Position, Size
 from gentree.core.model import TreeModel
 from gentree.ui.edge_item import EdgeItem
-from gentree.ui.node_item import NodeItem
+from gentree.ui.node_item import NODE_BOUNDING_MARGIN, NodeItem
 
 __all__ = ["MOVE_ANIMATION_MS", "TreeScene"]
 
@@ -65,12 +65,17 @@ class TreeScene(QGraphicsScene):
         self._nodes: dict[str, NodeItem] = {}
         self._edges: dict[str, EdgeItem] = {}
         self._edge_parent: dict[str, str] = {}
-        self._placed: set[str] = set()
+        # Plain-float caches of what the items show, so a sync only touches the
+        # items whose geometry changed (O(n) float work, O(changed) Qt calls).
+        self._pos: dict[str, tuple[float, float]] = {}
+        self._edge_keys: dict[str, tuple[float, ...]] = {}
+        self._content = QRectF()
         self._editing: str | None = None
         self._edited_document: QTextDocument | None = None
         self.animations_enabled = True
         self._animate_next = False
         self._offsets: dict[str, QPointF] = {}
+        self._anim_edges: list[tuple[EdgeItem, str, str]] = []
         self._animation = QVariantAnimation(self)
         self._animation.setStartValue(0.0)
         self._animation.setEndValue(1.0)
@@ -100,12 +105,10 @@ class TreeScene(QGraphicsScene):
         """Bounding rectangle of all node boxes at their final positions (scene coordinates).
 
         Edges always lie within this rectangle. Hover buttons and the cosmetic
-        move animation are not included.
+        move animation are not included. Computed once per :meth:`sync` (it is
+        the union of every node's ``boundingRect`` at its ``pos``).
         """
-        rect = QRectF()
-        for item in self._nodes.values():
-            rect = rect.united(item.boundingRect().translated(item.pos()))
-        return rect
+        return QRectF(self._content)
 
     # ------------------------------------------------------- node requests
     def request_add_child(self, node_id: str) -> None:
@@ -222,6 +225,7 @@ class TreeScene(QGraphicsScene):
             self._animation.stop()
         self._apply_offsets(0.0)
         self._offsets.clear()
+        self._anim_edges = []
 
     def _visual_pos(self, nid: str, item: NodeItem) -> QPointF:
         offset = self._offsets.get(nid)
@@ -237,21 +241,29 @@ class TreeScene(QGraphicsScene):
     def _on_animation_finished(self) -> None:
         self._apply_offsets(0.0)
         self._offsets.clear()
+        self._anim_edges = []
 
     def _apply_offsets(self, factor: float) -> None:
-        moved = set(self._offsets)
-        for nid in moved:
+        if not self._offsets:
+            return
+        offsets = self._offsets
+        for nid, offset in offsets.items():
             item = self._nodes.get(nid)
             if item is not None:
-                off = self._offsets[nid] * factor
+                off = offset * factor
                 item.set_visual_offset(off.x(), off.y())
+        zero = QPointF()
+        for edge, pid, cid in self._anim_edges:
+            edge.set_visual_offset(offsets.get(pid, zero) * factor, offsets.get(cid, zero) * factor)
+
+    def _collect_animated_edges(self) -> None:
+        """The edges touching a moving node (the only ones redrawn per frame)."""
+        moved = self._offsets
+        self._anim_edges = []
         for cid, edge in self._edges.items():
-            pid = self._edge_parent.get(cid)
-            if cid not in moved and pid not in moved:
-                continue
-            po = self._offsets.get(pid, QPointF()) * factor if pid is not None else QPointF()
-            co = self._offsets.get(cid, QPointF()) * factor
-            edge.set_visual_offset(po, co)
+            pid = self._edge_parent.get(cid, "")
+            if cid in moved or pid in moved:
+                self._anim_edges.append((edge, pid, cid))
 
     # ------------------------------------------------------------- pipeline
     def measure(self, model: TreeModel) -> dict[str, Size]:
@@ -270,6 +282,22 @@ class TreeScene(QGraphicsScene):
             sizes[node.id] = item.box_size()
         return sizes
 
+    def _compute_content(self, sizes: Mapping[str, Size]) -> QRectF:
+        """Union of the nodes' bounding rects, in floats (same arithmetic as Qt's)."""
+        if not self._pos:
+            return QRectF()
+        half = NODE_BOUNDING_MARGIN
+        left = top = float("inf")
+        right = bottom = float("-inf")
+        for nid, (x, y) in self._pos.items():
+            w, h = sizes[nid]
+            lx, ty = x - half, y - half
+            left = min(left, lx)
+            top = min(top, ty)
+            right = max(right, lx + (w + 2 * half))
+            bottom = max(bottom, ty + (h + 2 * half))
+        return QRectF(left, top, right - left, bottom - top)
+
     def sync(self, model: TreeModel, positions: Mapping[str, Position]) -> None:
         """Place items at ``positions`` (box top-left), route edges, drop stale items.
 
@@ -282,55 +310,69 @@ class TreeScene(QGraphicsScene):
         before: dict[str, QPointF] = {}
         if animate:
             before = {
-                nid: self._visual_pos(nid, it)
-                for nid, it in self._nodes.items()
-                if nid in self._placed
+                nid: self._visual_pos(nid, self._nodes[nid])
+                for nid in self._pos
+                if nid in self._nodes
             }
         self.finish_animation()
 
-        live = set(positions)
+        live = positions.keys()
         for nid in [n for n in self._nodes if n not in live]:
             if nid == self._editing:
                 self._editing = None
                 self._disconnect_edited_document()
+            self._pos.pop(nid, None)
             self.removeItem(self._nodes.pop(nid))
         for cid in [c for c in self._edges if c not in live]:
             self._edge_parent.pop(cid, None)
+            self._edge_keys.pop(cid, None)
             self.removeItem(self._edges.pop(cid))
 
+        cached = self._pos
+        nodes = self._nodes
         for nid, (x, y) in positions.items():
-            self._nodes[nid].setPos(x, y)
-        self._placed = live
+            xy = (x, y)
+            if cached.get(nid) != xy:
+                nodes[nid].setPos(x, y)
+                cached[nid] = xy
 
+        sizes = {nid: item.box_size() for nid, item in nodes.items()}
         half_gap = self._config.v_gap / 2
         for node in model.nodes():
-            if node.parent_id is None:
+            pid = node.parent_id
+            if pid is None:
                 continue
-            parent_item = self._nodes[node.parent_id]
-            child_item = self._nodes[node.id]
-            p_rect = parent_item.box_rect().translated(parent_item.pos())
-            c_rect = child_item.box_rect().translated(child_item.pos())
-            start = QPointF(p_rect.center().x(), p_rect.bottom())
-            end = QPointF(c_rect.center().x(), c_rect.top())
+            cid = node.id
+            px, py = cached[pid]
+            pw, ph = sizes[pid]
+            cx, cy = cached[cid]
+            cw = sizes[cid][0]
+            key = (px, py, pw, ph, cx, cy, cw)
+            edge = self._edges.get(cid)
+            if edge is None:
+                edge = EdgeItem(cid)
+                self._edges[cid] = edge
+                self.addItem(edge)
+            elif self._edge_keys.get(cid) == key:
+                continue
+            self._edge_keys[cid] = key
+            self._edge_parent[cid] = pid
+            start = QPointF(px + pw / 2, py + ph)
+            end = QPointF(cx + cw / 2, cy)
             # Rows are top-aligned and spaced by v_gap below the tallest box, so the
             # bus line half a gap above the child row never crosses a box.
-            bus_y = max(end.y() - half_gap, start.y())
-            edge = self._edges.get(node.id)
-            if edge is None:
-                edge = EdgeItem(node.id)
-                self._edges[node.id] = edge
-                self.addItem(edge)
-            self._edge_parent[node.id] = node.parent_id
-            edge.set_route(start, end, bus_y)
+            edge.set_route(start, end, max(cy - half_gap, py + ph))
 
         if animate:
             for nid, old in before.items():
-                item = self._nodes.get(nid)
+                item = nodes.get(nid)
                 if item is not None and item.pos() != old:
                     self._offsets[nid] = old - item.pos()
             if self._offsets:
+                self._collect_animated_edges()
                 self._apply_offsets(1.0)
                 self._animation.start()
 
-        self.setSceneRect(self.content_rect())
+        self._content = self._compute_content(sizes)
+        self.setSceneRect(self._content)
         self.synced.emit()

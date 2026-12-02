@@ -54,6 +54,7 @@ from gentree.ui import theme
 
 __all__ = [
     "HOVER_HIDE_DELAY_MS",
+    "NODE_BOUNDING_MARGIN",
     "HoverOverlay",
     "NameEditor",
     "NodeHost",
@@ -63,6 +64,10 @@ __all__ = [
 ]
 
 NODE_Z: Final = 1.0
+# Half the widest border pen: how far a box's drawing extends past its rectangle.
+NODE_BOUNDING_MARGIN: Final = (
+    max(theme.NODE_BORDER_WIDTH, theme.ROOT_BORDER_WIDTH, theme.SELECTION_BORDER_WIDTH) / 2
+)
 HOVER_Z: Final = 2.0  # a hovered node (and its overlay) is drawn above its neighbours
 HOVER_HIDE_DELAY_MS: Final = 150
 ADD_CHILD_LABEL: Final = "+ Child"
@@ -388,12 +393,12 @@ class NodeItem(QGraphicsItem):
         doc = self._text.document()
         self._text.setPlainText(self.label)
         max_text_w = cfg.max_box_w - 2 * cfg.padding
-        doc.setTextWidth(-1)
-        # Round up so laying out at the box's inner width never wraps further.
-        natural_w = float(math.ceil(doc.idealWidth()))
-        if natural_w > max_text_w:
-            doc.setTextWidth(max_text_w)
-            natural_w = min(float(math.ceil(doc.idealWidth())), max_text_w)
+        # One layout at the maximum text width: lines that fit are not wrapped, so
+        # idealWidth() is the natural width of the widest line (capped at the
+        # maximum). Never laying out unbounded keeps huge names fast. Round up so
+        # laying out at the box's inner width never wraps further.
+        doc.setTextWidth(max_text_w)
+        natural_w = min(float(math.ceil(doc.idealWidth())), max_text_w)
         content_h = doc.size().height()
         size = box_size_for_content(natural_w, content_h, cfg)
         # Lay the text out across the box's inner width so centring works, then
@@ -512,9 +517,7 @@ class NodeItem(QGraphicsItem):
         return QRectF(0.0, 0.0, self._size[0], self._size[1])
 
     def boundingRect(self) -> QRectF:  # noqa: N802 - Qt override
-        half = (
-            max(theme.NODE_BORDER_WIDTH, theme.ROOT_BORDER_WIDTH, theme.SELECTION_BORDER_WIDTH) / 2
-        )
+        half = NODE_BOUNDING_MARGIN
         return self.box_rect().adjusted(-half, -half, half, half)
 
     def paint(

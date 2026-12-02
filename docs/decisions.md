@@ -470,3 +470,62 @@ Ambiguity decisions, recorded per CLAUDE.md rule 5. Newest last.
   `save_as(path=None)` received `False` as the path, which crashed in the event loop. The
   regression tests trigger the real actions and shortcuts with
   `qtbot.captureExceptions()`, and one test triggers every action in the window.
+
+## M10: Hardening + packaging
+- **Performance target:** Add Child on a 2,000-node tree must take under 50 ms for
+  layout and sync. It is measured through the real pipeline: `Controller.push(AddChildCommand)`
+  runs measure, layout, runtime geometry, scene sync and the view's scene-rect update. The
+  numbers below are medians of 15 adds with Unicode names, macOS, Python 3.14, PySide6 6.12,
+  offscreen.
+
+  | shape (2,000 nodes) | before M10 | after M10 | UI Add Child incl. first animation frame |
+  |---|---|---|---|
+  | wide (all children of root) | 36.9 ms | 6.4 ms | 9.0 ms |
+  | deep (a single chain) | 41.3 ms | 16.7 ms | 29.9 ms |
+  | balanced (ternary) | 37.3 ms | 6.9 ms | 10.5 ms |
+  | random | 40.2 ms (max 65) | 7.6 ms (max 20) | 29.2 ms |
+
+  The UI-thread autosave snapshot (`dump_document`) costs about 2.2 ms per add at 2,000
+  nodes. Opening a 2,000-node tree takes about 0.7 to 0.9 s, almost all of it measuring
+  2,000 text labels once.
+- **Optimisations (no behaviour change):**
+  - `TreeScene.sync` keeps plain-float caches of each item's position and each edge's
+    route inputs. It calls `setPos` only for nodes that moved and re-routes only edges
+    whose parent or child geometry changed. The float work is still O(n), but Qt calls
+    are proportional to the number of changes.
+  - `content_rect()` is computed once per sync from the same floats, with the same
+    arithmetic as uniting the `boundingRect`s, and cached. Before, each sync rebuilt it
+    twice with a QRectF union over all nodes.
+  - The move animation keeps the list of edges that touch a moving node and redraws only
+    those per frame. Finishing an animation with nothing moving is now free; it used to
+    walk every edge.
+  - `NodeItem` measures text with a single layout at the maximum text width instead of
+    an unbounded layout first. The result is identical, because lines that fit are not
+    wrapped.
+- **Perf test:** `test_add_child_at_2000_nodes_within_budget` (wide, deep, balanced,
+  random) asserts that the median of 9 adds is under 50 ms for the pipeline and for the
+  snapshot. Current medians leave a 3x to 7x margin, so a loaded machine does not make it
+  flaky.
+- **Hardening:**
+  - **SIGTERM/SIGINT:** `app.main` installs handlers that quit the event loop cleanly, so
+    the open edit is committed, the autosave flushed and the lock released. A 200 ms
+    timer gives Python a chance to run the handlers; the previous handlers are restored
+    afterwards. `app.aboutToQuit` also calls `MainWindow.finish()`. Tested with a real
+    subprocess that receives SIGTERM.
+  - **Other checks** (tests added; no problems found):
+    - very deep trees in the UI (4,000 levels: layout, sync, add, undo, paint; the scene
+      code has no recursion);
+    - huge names (20,000 characters: unbroken, words, RTL plus many lines);
+    - repeated Open/New cycles: at most one autosave worker alive, scene items equal to
+      the model, every lock released and no lock files left after closing.
+- **Deliberately left:**
+  - A single *unbroken* name of about 200,000 characters takes about 6 s to lay out the
+    first time (Qt text layout with wrap-anywhere). Names are stored verbatim with no
+    length limit, and normal names take microseconds.
+  - SIGKILL or a power loss cannot flush. Atomic writes guarantee the file is the last
+    completed save (kill test, M7), and the stale lock is taken over on the next start
+    (M8).
+- **Packaging:** `gentree.spec` (PyInstaller, one-folder build, plus an `.app` bundle on
+  macOS) is provided but **not built or tested**. PyInstaller is not a dependency.
+  `README.md` documents install, run, shortcuts, the file format, autosave/`.bak`/`.lock`,
+  the untitled location, `GENTREE_DATA_DIR`, the checks and the project layout.
