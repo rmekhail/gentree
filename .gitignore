@@ -9,3 +9,4 @@ __pycache__/
 *.lock
 *.gtree.bak
 *.tmp
+testsave.gtree
