@@ -540,3 +540,206 @@ def test_save_and_new_shortcuts(qtbot: QtBot, data: Path, tmp_path: Path) -> Non
     assert len(c.document.model) == 1 and w.file_path == data / "untitled.gtree"
     assert "confirm" not in dlg(w).calls
     w.close()
+
+
+# ------------------------------------------ re-verification of the M9 fixes
+def _opened(qtbot: QtBot, data: Path, tmp_path: Path, n: int = 12) -> tuple[MainWindow, Path]:
+    path = tmp_path / "tree.gtree"
+    write_tree(path, "Root", *[f"child number {i}" for i in range(n)])
+    w = win(qtbot, data, read_document(path), path)
+    return w, path
+
+
+def _close_and_check(w: MainWindow, path: Path, raw: bytes, expect_write: bool) -> None:
+    w.close()
+    assert (path.read_bytes() != raw) is expect_write
+
+
+def test_zoom_then_back_is_not_a_change(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    """'Only when changed': a user zoom that ends at exactly the view the file was
+    shown with writes nothing. (set_zoom round trips drift the centre by ~2 scene
+    units at 1x->2x->1x, so the centre is put back explicitly here.)"""
+    w, path = _opened(qtbot, data, tmp_path)
+    raw = path.read_bytes()
+    start = w.view.view_state()
+    w.view.set_zoom(2.0)
+    w.view.set_zoom(start.zoom)
+    w.view.centerOn(start.center_x, start.center_y)
+    # QGraphicsView.centerOn lands within 1 scene unit (the documented tolerance)
+    assert w.view.view_state().center_x == pytest.approx(start.center_x, abs=1.0)
+    _close_and_check(w, path, raw, expect_write=False)
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Right, Qt.Key.Key_Down, Qt.Key.Key_PageDown])
+def test_keyboard_scrolling_counts_as_user_change(
+    qtbot: QtBot, data: Path, tmp_path: Path, key: Qt.Key
+) -> None:
+    w, path = _opened(qtbot, data, tmp_path, n=40)
+    w.view.set_zoom(3.0)
+    w.view.centerOn(0, 0)
+    w.close_view_probe = w.view.view_state()  # type: ignore[attr-defined]
+    raw_before = path.read_bytes()
+    w.view.setFocus()
+    before = w.view.view_state()
+    for _ in range(5):
+        qtbot.keyClick(w.view, key)
+    after = w.view.view_state()
+    moved = abs(after.center_x - before.center_x) + abs(after.center_y - before.center_y) > 1
+    assert moved, "precondition: the key scrolled the view"
+    w.close()
+    saved = read_document(path).view
+    assert path.read_bytes() != raw_before
+    assert saved.center_x == pytest.approx(after.center_x, abs=1.5)
+    assert saved.center_y == pytest.approx(after.center_y, abs=1.5)
+
+
+def test_plain_wheel_scroll_counts_as_user_change(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    from PySide6.QtGui import QWheelEvent
+
+    w, path = _opened(qtbot, data, tmp_path, n=40)
+    raw = path.read_bytes()
+    w.view.set_zoom(3.0)
+    vp = w.view.viewport()
+    pos = QPointF(vp.rect().center())
+    before = w.view.view_state()
+    for _ in range(3):
+        ev = QWheelEvent(
+            pos,
+            QPointF(vp.mapToGlobal(pos.toPoint())),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            NOMOD,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(vp, ev)
+    after = w.view.view_state()
+    assert after.zoom == pytest.approx(3.0)  # plain wheel scrolls, never zooms
+    assert abs(after.center_y - before.center_y) > 1, "precondition: wheel scrolled"
+    w.close()
+    assert path.read_bytes() != raw
+    assert read_document(path).view.center_y == pytest.approx(after.center_y, abs=1.5)
+
+
+def test_fit_without_change_writes_nothing(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    path = tmp_path / "fit.gtree"
+    write_tree(path, "A", "b")
+    first = win(qtbot, data, read_document(path), path)
+    first.view.fit_all()
+    first.close()  # stores the fitted view
+    raw = path.read_bytes()
+    w = win(qtbot, data / "2", read_document(path), path)
+    w.view.fit_all()  # same fit again
+    _close_and_check(w, path, raw, expect_write=False)
+
+
+def test_auto_scroll_after_add_child_needs_no_extra_write(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    w, path = _opened(qtbot, data, tmp_path, n=30)
+    w.view.set_zoom(3.0)
+    w.view.centerOn(0, 0)
+    w.scene.end_edit()
+    svc = w.controller.autosave
+    assert svc is not None
+    leaf = w.controller.document.model.root.children[-1]
+    new_id = w.add_child(leaf)
+    assert new_id is not None
+    w.scene.commit_edit()
+    assert svc.flush(5)
+    writes = svc.saves_written
+    w.close()
+    # one optional view write on close (the user zoomed), never more
+    assert svc.saves_written - writes <= 1
+    back = read_document(path)
+    assert new_id in {n.id for n in back.model.nodes()}
+    assert back.view.zoom == pytest.approx(3.0)
+
+
+def test_switch_after_pan_saves_old_view(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w, path = _opened(qtbot, data, tmp_path, n=40)
+    other = tmp_path / "other.gtree"
+    other_raw = write_tree(other, "O")
+    w.view.set_zoom(3.0)
+    h = w.view.horizontalScrollBar()
+    h.triggerAction(h.SliderAction.SliderPageStepAdd)  # a user scroll-bar action
+    panned = w.view.view_state()
+    assert w.open_document(other)
+    saved = read_document(path).view
+    assert saved.center_x == pytest.approx(panned.center_x, abs=1.5)
+    assert other.read_bytes() == other_raw
+    w.close()
+    assert other.read_bytes() == other_raw  # untouched second file not rewritten
+
+
+def test_untouched_file_never_rewritten_after_resize(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    w, path = _opened(qtbot, data, tmp_path)
+    raw = path.read_bytes()
+    w.resize(500, 400)
+    qtbot.wait(20)
+    w.resize(1300, 900)
+    qtbot.wait(20)
+    _close_and_check(w, path, raw, expect_write=False)
+
+
+def test_genuine_middle_drag_pan_saved_on_close(qtbot: QtBot, data: Path, tmp_path: Path) -> None:
+    w, path = _opened(qtbot, data, tmp_path, n=40)
+    w.scene.end_edit()
+    w.view.set_zoom(3.0)
+    w.view.centerOn(0, 0)
+    w.close_probe = None  # type: ignore[attr-defined]
+    raw = path.read_bytes()
+    w.view.set_zoom(3.0)  # baseline-independent: re-zoom to the same value
+    p = QPoint(300, 300)
+    _mouse(w, QEvent.Type.MouseButtonPress, p, Qt.MouseButton.MiddleButton)
+    _mouse(w, QEvent.Type.MouseMove, p + QPoint(-120, -60), Qt.MouseButton.MiddleButton)
+    _mouse(w, QEvent.Type.MouseButtonRelease, p + QPoint(-120, -60), Qt.MouseButton.MiddleButton)
+    after = w.view.view_state()
+    w.close()
+    assert path.read_bytes() != raw
+    saved = read_document(path).view
+    assert saved.center_x == pytest.approx(after.center_x, abs=1.5)
+    assert saved.zoom == pytest.approx(3.0)
+
+
+def test_every_action_in_every_menu_raises_nothing(
+    qtbot: QtBot, data: Path, tmp_path: Path
+) -> None:
+    """Trigger every QAction reachable from the menu bar (dialogs answer 'cancel');
+    pytest-qt fails the test on any exception raised inside the Qt event loop."""
+    from PySide6.QtGui import QAction
+
+    recent_file = tmp_path / "r.gtree"
+    write_tree(recent_file, "R")
+    w = win(qtbot, data)
+    w.recent.add(recent_file)
+    w.rebuild_recent_menu()
+    type_text(w, "x")
+    seen: list[str] = []
+    with qtbot.captureExceptions() as exceptions:
+        for top in w.menuBar().actions():
+            menu = top.menu()
+            assert menu is not None
+            menu.aboutToShow.emit()
+            stack = list(menu.actions())
+            while stack:
+                act = stack.pop(0)
+                sub = act.menu()
+                if sub is not None:
+                    sub.aboutToShow.emit()
+                    stack.extend(sub.actions())
+                    continue
+                if act.isSeparator() or not act.isEnabled() or not isinstance(act, QAction):
+                    continue
+                seen.append(act.text().replace("&", ""))
+                act.trigger()
+                QApplication.processEvents()
+    assert exceptions == [], exceptions
+    assert {"New", "Save", "Fit to Window", "Animate Changes"} <= set(seen)
+    # Edit > Undo/Redo were reached but disabled after the recent file was opened
+    # (fresh history); they are exercised through real shortcuts above.
+    assert any(s.startswith("Open") for s in seen)
+    w.close()
